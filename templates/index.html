@@ -1,0 +1,601 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>TMS Control Flota & Art. 25 bis — 11 Tríos</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Roboto:wght@400;500;700&display=swap" rel="stylesheet">
+  <script src="https://cdn.tailwindcss.com"></script>
+  <style>
+    body { font-family: 'Roboto', sans-serif; background-color: #0f172a; color: #e2e8f0; }
+    .tab-btn.active { background-color: #1e3a8a; color: #ffffff; border-color: #3b82f6; }
+    .cell-CARGA { background-color: #1e3a8a; color: #dbeafe; font-weight: 700; }
+    .cell-RETORNO { background-color: #78350f; color: #fef3c7; font-weight: 500; }
+    .cell-LIBRE { background-color: #14532d; color: #dcfce7; font-weight: 600; }
+    .cell-LICENCIA, .cell-VACACIONES { background-color: #7f1d1d; color: #fee2e2; font-weight: 700; }
+    .cell-R-CARGA { background-color: #9a3412; color: #ffedd5; font-weight: 700; }
+    .cell-R-VACIO { background-color: #075985; color: #e0f2fe; font-weight: 500; }
+    .cell-DASH { background-color: #1e293b; color: #475569; }
+    .sticky-col { position: sticky; left: 0; z-index: 10; background-color: #1e293b; }
+    .sticky-col-2 { position: sticky; left: 56px; z-index: 10; background-color: #1e293b; }
+    .sticky-col-3 { position: sticky; left: 196px; z-index: 10; background-color: #1e293b; }
+    ::-webkit-scrollbar { width: 8px; height: 8px; }
+    ::-webkit-scrollbar-track { background: #0f172a; }
+    ::-webkit-scrollbar-thumb { background: #334155; border-radius: 4px; }
+  </style>
+</head>
+<body class="min-h-screen flex flex-col">
+
+  <!-- TOP HEADER -->
+  <header class="bg-slate-900 border-b border-slate-800 px-4 py-3 sticky top-0 z-30">
+    <div class="max-w-7xl mx-auto flex flex-wrap items-center justify-between gap-3">
+      <div class="flex items-center gap-3">
+        <div class="w-9 h-9 rounded-lg bg-blue-900 border border-blue-500 flex items-center justify-center font-bold text-white text-sm">
+          TMS
+        </div>
+        <div>
+          <h1 class="text-base sm:text-lg font-bold text-white leading-tight">Control Flota & Art. 25 bis (Chile)</h1>
+          <p class="text-xs text-slate-400">Sistema 11 Tríos • 33 Choferes Activos • PostgreSQL en tiempo real</p>
+        </div>
+      </div>
+
+      <div class="flex flex-wrap items-center gap-2">
+        <select id="monthSelect" onchange="loadState()" class="bg-slate-800 border border-slate-700 text-sm text-white rounded-lg px-3 py-1.5">
+          <option value="2026-12" selected>Diciembre 2026</option>
+          <option value="2027-01">Enero 2027</option>
+          <option value="2027-02">Febrero 2027</option>
+          <option value="2027-03">Marzo 2027</option>
+        </select>
+
+        <label class="flex items-center gap-2 bg-slate-800 border border-slate-700 rounded-lg px-3 py-1.5 text-xs cursor-pointer">
+          <input type="checkbox" id="chkNavidad" onchange="toggleNavidad()" class="accent-emerald-500 w-4 h-4">
+          <span>Feriado 25/12</span>
+        </label>
+
+        <button onclick="copyWhatsAppReport()" class="bg-emerald-700 hover:bg-emerald-600 text-white text-xs font-semibold px-3 py-1.5 rounded-lg transition">
+          Copiar Reporte WhatsApp
+        </button>
+
+        <a href="/api/export/csv" class="bg-slate-700 hover:bg-slate-600 text-white text-xs font-semibold px-3 py-1.5 rounded-lg transition">
+          Exportar CSV
+        </a>
+      </div>
+    </div>
+  </header>
+
+  <!-- NAVIGATION TABS -->
+  <nav class="bg-slate-900/80 border-b border-slate-800 px-4 py-2">
+    <div class="max-w-7xl mx-auto flex flex-wrap gap-2">
+      <button onclick="switchTab('panel')" id="tab-panel" class="tab-btn active px-3.5 py-1.5 rounded-lg text-xs font-semibold border border-slate-700 transition">Panel & Alertas</button>
+      <button onclick="switchTab('matriz')" id="tab-matriz" class="tab-btn px-3.5 py-1.5 rounded-lg text-xs font-semibold border border-slate-700 text-slate-300 hover:bg-slate-800 transition">Matriz 11 Tríos</button>
+      <button onclick="switchTab('retornos')" id="tab-retornos" class="tab-btn px-3.5 py-1.5 rounded-lg text-xs font-semibold border border-slate-700 text-slate-300 hover:bg-slate-800 transition">Retornos (Carga/Vacío)</button>
+      <button onclick="switchTab('art25')" id="tab-art25" class="tab-btn px-3.5 py-1.5 rounded-lg text-xs font-semibold border border-slate-700 text-slate-300 hover:bg-slate-800 transition">Control Art. 25 bis</button>
+      <button onclick="switchTab('flota')" id="tab-flota" class="tab-btn px-3.5 py-1.5 rounded-lg text-xs font-semibold border border-slate-700 text-slate-300 hover:bg-slate-800 transition">Flota & Patentes</button>
+      <button onclick="switchTab('contingencia')" id="tab-contingencia" class="tab-btn px-3.5 py-1.5 rounded-lg text-xs font-semibold border border-slate-700 text-slate-300 hover:bg-slate-800 transition">Contingencia & Google Sheets</button>
+    </div>
+  </nav>
+
+  <!-- TOAST NOTIFICATION -->
+  <div id="toast" class="fixed bottom-4 right-4 z-50 hidden bg-emerald-700 text-white text-xs font-semibold px-4 py-2.5 rounded-lg shadow-xl border border-emerald-500"></div>
+
+  <!-- MAIN CONTENT -->
+  <main class="max-w-7xl w-full mx-auto p-4 flex-1">
+
+    <!-- TAB 1: PANEL & ALERTAS -->
+    <section id="view-panel" class="space-y-5">
+      <div class="grid grid-cols-2 md:grid-cols-5 gap-3" id="kpiGrid"></div>
+
+      <div class="grid grid-cols-1 lg:grid-cols-3 gap-4">
+        <!-- Alertas en vivo -->
+        <div class="lg:col-span-2 bg-slate-900 border border-slate-800 rounded-xl p-4">
+          <div class="flex items-center justify-between mb-3">
+            <h2 class="text-sm font-bold text-white uppercase tracking-wide">Centro de Alertas Operacionales & Art. 25 bis</h2>
+            <span id="alertCountBadge" class="text-xs font-bold px-2.5 py-0.5 rounded-full bg-slate-800 text-slate-300">0</span>
+          </div>
+          <div id="alertsList" class="space-y-2 max-h-96 overflow-y-auto pr-1"></div>
+        </div>
+
+        <!-- Recomendador de Reemplazo -->
+        <div class="bg-slate-900 border border-slate-800 rounded-xl p-4 flex flex-col justify-between">
+          <div>
+            <h2 class="text-sm font-bold text-white uppercase tracking-wide mb-2">Recomendador de Reemplazo</h2>
+            <p class="text-xs text-slate-400 mb-3">Selecciona una fecha para ver qué choferes están LIBRES hoy, no cargan mañana y tienen menor carga mensual.</p>
+            <input type="date" id="recDate" value="2026-12-01" onchange="renderRecommender()" class="w-full bg-slate-800 border border-slate-700 rounded-lg px-3 py-1.5 text-sm text-white mb-3">
+            <div id="recommenderList" class="space-y-2"></div>
+          </div>
+          <div class="mt-4 pt-3 border-t border-slate-800 text-[11px] text-slate-400">
+            Regla Art. 25 bis: Máx. 5h conducción continua / 2h descanso; 8h descanso ininterrumpido en 24h; ≥2 domingos libres/mes.
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 2: MATRIZ 11 TRÍOS -->
+    <section id="view-matriz" class="hidden space-y-3">
+      <div class="flex flex-wrap items-center justify-between gap-2 bg-slate-900 border border-slate-800 rounded-xl p-3">
+        <p class="text-xs text-slate-300">Haz clic en cualquier celda para rotar el turno: <span class="text-blue-300 font-bold">CARGA</span> → <span class="text-amber-300 font-bold">RETORNO</span> → <span class="text-emerald-300 font-bold">LIBRE</span> → <span class="text-red-300 font-bold">LICENCIA</span> → <span class="text-red-300 font-bold">VACACIONES</span>. Se guarda al instante en PostgreSQL.</p>
+      </div>
+      <div class="overflow-x-auto bg-slate-900 border border-slate-800 rounded-xl">
+        <table class="w-full text-xs border-collapse" id="matrizTable"></table>
+      </div>
+    </section>
+
+    <!-- TAB 3: RETORNOS -->
+    <section id="view-retornos" class="hidden space-y-3">
+      <div class="bg-slate-900 border border-slate-800 rounded-xl p-3 text-xs text-slate-300">
+        Haz clic en cualquier celda de retorno para alternar <span class="text-orange-300 font-bold">R-CARGA</span> (meta 7–8 diarios) y <span class="text-sky-300 font-bold">R-VACIO</span>.
+      </div>
+      <div class="overflow-x-auto bg-slate-900 border border-slate-800 rounded-xl">
+        <table class="w-full text-xs border-collapse" id="retornosTable"></table>
+      </div>
+    </section>
+
+    <!-- TAB 4: ART. 25 BIS -->
+    <section id="view-art25" class="hidden space-y-3">
+      <div class="overflow-x-auto bg-slate-900 border border-slate-800 rounded-xl">
+        <table class="w-full text-xs text-left border-collapse">
+          <thead class="bg-slate-800 text-slate-200 uppercase text-[11px]">
+            <tr>
+              <th class="p-2.5 border-b border-slate-700">Trío</th>
+              <th class="p-2.5 border-b border-slate-700">Chofer</th>
+              <th class="p-2.5 border-b border-slate-700">Tracto / Semirrem.</th>
+              <th class="p-2.5 border-b border-slate-700 text-center">Viajes</th>
+              <th class="p-2.5 border-b border-slate-700 text-center">Conducción (9h)</th>
+              <th class="p-2.5 border-b border-slate-700 text-center">Espera (Tope 88h)</th>
+              <th class="p-2.5 border-b border-slate-700 text-center">Aux. a Jornada</th>
+              <th class="p-2.5 border-b border-slate-700 text-center">Jornada Ord. (180h)</th>
+              <th class="p-2.5 border-b border-slate-700 text-center">Margen</th>
+              <th class="p-2.5 border-b border-slate-700 text-center">Dom. Libres</th>
+              <th class="p-2.5 border-b border-slate-700 text-center">Estado Legal</th>
+            </tr>
+          </thead>
+          <tbody id="art25Body" class="divide-y divide-slate-800"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- TAB 5: FLOTA & PATENTES -->
+    <section id="view-flota" class="hidden space-y-4">
+      <div class="bg-slate-900 border border-slate-800 rounded-xl p-4">
+        <h2 class="text-sm font-bold text-white uppercase mb-3">Dotación Activa (33 Choferes) — Edición Directa en PostgreSQL</h2>
+        <div class="overflow-x-auto">
+          <table class="w-full text-xs text-left border-collapse">
+            <thead class="bg-slate-800 text-slate-200 uppercase text-[11px]">
+              <tr>
+                <th class="p-2">Trío</th>
+                <th class="p-2">Chofer</th>
+                <th class="p-2">Patente Tracto</th>
+                <th class="p-2">Semirremolque</th>
+                <th class="p-2">Equipo</th>
+                <th class="p-2">Teléfono</th>
+                <th class="p-2">Observaciones</th>
+                <th class="p-2 text-center">Guardar</th>
+              </tr>
+            </thead>
+            <tbody id="flotaActiveBody" class="divide-y divide-slate-800"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="bg-slate-900 border border-slate-800 rounded-xl p-4">
+        <h2 class="text-sm font-bold text-amber-300 uppercase mb-3">Inactivos, Licencias y Unidades de Reserva</h2>
+        <div class="overflow-x-auto">
+          <table class="w-full text-xs text-left border-collapse">
+            <thead class="bg-slate-800 text-slate-200 uppercase text-[11px]">
+              <tr>
+                <th class="p-2">Grupo</th>
+                <th class="p-2">Chofer / Referencia</th>
+                <th class="p-2">Tracto</th>
+                <th class="p-2">Semirremolque</th>
+                <th class="p-2">Equipo</th>
+                <th class="p-2">Estado</th>
+                <th class="p-2">Observaciones</th>
+              </tr>
+            </thead>
+            <tbody id="flotaOtherBody" class="divide-y divide-slate-800"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 6: CONTINGENCIA & GOOGLE SHEETS -->
+    <section id="view-contingencia" class="hidden grid grid-cols-1 lg:grid-cols-2 gap-4">
+      <!-- Bitácora -->
+      <div class="bg-slate-900 border border-slate-800 rounded-xl p-4 space-y-4">
+        <h2 class="text-sm font-bold text-white uppercase">Bitácora de Contingencias (Licencias / Panas)</h2>
+        <form onsubmit="submitContingency(event)" class="grid grid-cols-2 gap-2 bg-slate-800/60 p-3 rounded-lg border border-slate-700">
+          <input type="date" id="cFecha" required class="bg-slate-900 border border-slate-700 rounded px-2 py-1.5 text-xs text-white">
+          <select id="cTipo" class="bg-slate-900 border border-slate-700 rounded px-2 py-1.5 text-xs text-white">
+            <option>Licencia Médica</option>
+            <option>Pana / Taller</option>
+            <option>Falta Imprevista</option>
+            <option>Retraso Carga/Ruta</option>
+            <option>Vacante</option>
+          </select>
+          <input type="text" id="cChofer" placeholder="Chofer afectado" required class="bg-slate-900 border border-slate-700 rounded px-2 py-1.5 text-xs text-white">
+          <input type="text" id="cUnidad" placeholder="Tracto / Semirrem." class="bg-slate-900 border border-slate-700 rounded px-2 py-1.5 text-xs text-white">
+          <input type="text" id="cSolucion" placeholder="Solución aplicada (reemplazo/muleto)" class="col-span-2 bg-slate-900 border border-slate-700 rounded px-2 py-1.5 text-xs text-white">
+          <button type="submit" class="col-span-2 bg-blue-700 hover:bg-blue-600 text-white text-xs font-bold py-1.5 rounded transition">Registrar Evento en PostgreSQL</button>
+        </form>
+        <div id="contingencyList" class="space-y-2 max-h-80 overflow-y-auto"></div>
+      </div>
+
+      <!-- Google Sheets Sync -->
+      <div class="bg-slate-900 border border-slate-800 rounded-xl p-4 space-y-4">
+        <h2 class="text-sm font-bold text-white uppercase">Sincronización Híbrida con Google Sheets / Drive</h2>
+        <p class="text-xs text-slate-400">
+          Si deseas actualizar patentes o estados desde una planilla de Google Drive: ve a <b>Archivo → Compartir → Publicar en la web → CSV</b>, pega el enlace abajo y presiona sincronizar. El servidor Flask leerá el CSV sin bloqueos CORS y actualizará PostgreSQL.
+        </p>
+        <div class="space-y-2">
+          <input type="url" id="gsUrl" placeholder="https://docs.google.com/spreadsheets/d/.../pub?output=csv" class="w-full bg-slate-800 border border-slate-700 rounded-lg px-3 py-2 text-xs text-white">
+          <button onclick="syncGoogleSheets()" class="w-full bg-emerald-700 hover:bg-emerald-600 text-white text-xs font-bold py-2 rounded-lg transition">
+            Sincronizar desde Google Sheets ahora
+          </button>
+        </div>
+        <div class="p-3 bg-slate-800/60 rounded-lg border border-slate-700 text-xs text-slate-300 space-y-1">
+          <p class="font-bold text-white">Columnas reconocidas automáticamente en tu CSV:</p>
+          <p><code class="text-blue-300">CODIGO</code> (o <code class="text-blue-300">CHOFER</code>), <code class="text-blue-300">TRACTO</code>, <code class="text-blue-300">SEMIRREMOLQUE</code>, <code class="text-blue-300">ESTADO</code>.</p>
+          <p class="text-slate-400 pt-1">Tip: Usa el botón superior <b>Exportar CSV</b> para obtener la plantilla exacta y subirla a tu Google Drive.</p>
+        </div>
+      </div>
+    </section>
+
+  </main>
+
+<script>
+let STATE = null;
+const CYCLE_STATUS = ["CARGA", "RETORNO", "LIBRE", "LICENCIA", "VACACIONES"];
+
+function showToast(msg, isError = false) {
+  const el = document.getElementById("toast");
+  el.textContent = msg;
+  el.className = `fixed bottom-4 right-4 z-50 text-white text-xs font-semibold px-4 py-2.5 rounded-lg shadow-xl border ${isError ? "bg-red-700 border-red-500" : "bg-emerald-700 border-emerald-500"}`;
+  el.classList.remove("hidden");
+  setTimeout(() => el.classList.add("hidden"), 2800);
+}
+
+function switchTab(tab) {
+  ["panel", "matriz", "retornos", "art25", "flota", "contingencia"].forEach(t => {
+    document.getElementById("view-" + t).classList.toggle("hidden", t !== tab);
+    const btn = document.getElementById("tab-" + t);
+    if (t === tab) btn.classList.add("active");
+    else btn.classList.remove("active");
+  });
+}
+
+async function loadState() {
+  const [y, m] = document.getElementById("monthSelect").value.split("-");
+  const res = await fetch(`/api/state?year=${y}&month=${m}`);
+  STATE = await res.json();
+  document.getElementById("chkNavidad").checked = !!STATE.params.feriado_navidad;
+  document.getElementById("gsUrl").value = STATE.params.google_sheets_csv_url || "";
+  document.getElementById("cFecha").value = new Date().toISOString().slice(0, 10);
+  renderAll();
+}
+
+function renderAll() {
+  renderKPIs();
+  renderAlerts();
+  renderRecommender();
+  renderMatriz();
+  renderRetornos();
+  renderArt25();
+  renderFlota();
+  renderContingencies();
+}
+
+function renderKPIs() {
+  const totalDesp = STATE.art25.reduce((s, x) => s + x.viajes, 0);
+  const cumpleCnt = STATE.art25.filter(x => x.cumple).length;
+  const maxOrd = Math.max(...STATE.art25.map(x => x.hrs_ord), 0);
+  const minDom = Math.min(...STATE.art25.map(x => x.dom_libres), 0);
+  const pendPat = STATE.active_drivers.filter(d => d.tracto === "PENDIENTE").length;
+
+  const cards = [
+    { lbl: "Despachos Mes", val: totalDesp, sub: `Meta: ${STATE.params.meta_diaria}/día Lun-Sáb`, color: "text-blue-400" },
+    { lbl: "Cumplimiento Art. 25 bis", val: `${cumpleCnt}/33`, sub: cumpleCnt === 33 ? "100% En norma" : `${33 - cumpleCnt} sobre tope`, color: cumpleCnt === 33 ? "text-emerald-400" : "text-amber-400" },
+    { lbl: "Máx. Jornada Ord.", val: `${maxOrd.toFixed(1)} h`, sub: `Tope legal: ${STATE.params.tope_ordinaria} h`, color: maxOrd <= 180 ? "text-emerald-400" : "text-red-400" },
+    { lbl: "Mín. Domingos Libres", val: `${minDom} dom`, sub: `Exigencia: ≥${STATE.params.min_domingos}/mes`, color: minDom >= 2 ? "text-emerald-400" : "text-red-400" },
+    { lbl: "Patentes Pendientes", val: pendPat, sub: `${33 - pendPat}/33 completas`, color: pendPat === 0 ? "text-emerald-400" : "text-amber-400" },
+  ];
+
+  document.getElementById("kpiGrid").innerHTML = cards.map(c => `
+    <div class="bg-slate-900 border border-slate-800 rounded-xl p-3.5">
+      <div class="text-[11px] uppercase font-semibold text-slate-400">${c.lbl}</div>
+      <div class="text-2xl font-bold mt-1 ${c.color}">${c.val}</div>
+      <div class="text-[11px] text-slate-500 mt-0.5">${c.sub}</div>
+    </div>
+  `).join("");
+}
+
+function renderAlerts() {
+  const list = document.getElementById("alertsList");
+  document.getElementById("alertCountBadge").textContent = STATE.alerts.length;
+  if (STATE.alerts.length === 0) {
+    list.innerHTML = `<div class="p-3 rounded-lg bg-emerald-950/60 border border-emerald-800 text-emerald-300 text-xs font-medium">Sin alertas activas. Toda la flota cumple el Art. 25 bis y la meta diaria de 15 camiones.</div>`;
+    return;
+  }
+  list.innerHTML = STATE.alerts.map(a => `
+    <div class="p-3 rounded-lg border text-xs ${a.level === "danger" ? "bg-red-950/50 border-red-800 text-red-200" : "bg-amber-950/40 border-amber-800 text-amber-200"}">
+      <div class="font-bold">${a.title}</div>
+      <div class="opacity-85 mt-0.5">${a.detail}</div>
+    </div>
+  `).join("");
+}
+
+function renderRecommender() {
+  const dt = document.getElementById("recDate").value;
+  const container = document.getElementById("recommenderList");
+  const idx = STATE.days.findIndex(d => d.date === dt);
+  if (idx === -1) {
+    container.innerHTML = `<p class="text-xs text-slate-500">Selecciona una fecha dentro del mes visible.</p>`;
+    return;
+  }
+  const nextDt = idx + 1 < STATE.days.length ? STATE.days[idx + 1].date : null;
+  const candidates = STATE.art25.filter(a => {
+    const sToday = (STATE.schedule[String(a.chofer_id)]?.[dt]?.estado_turno) || "LIBRE";
+    const sNext = nextDt ? ((STATE.schedule[String(a.chofer_id)]?.[nextDt]?.estado_turno) || "LIBRE") : "LIBRE";
+    return sToday === "LIBRE" && sNext !== "CARGA";
+  }).sort((a, b) => a.hrs_ord - b.hrs_ord);
+
+  if (candidates.length === 0) {
+    container.innerHTML = `<div class="p-2.5 rounded bg-red-950/50 border border-red-800 text-xs text-red-200">No hay choferes libres sin carga al día siguiente. Activar chofer volante.</div>`;
+    return;
+  }
+  container.innerHTML = candidates.slice(0, 5).map(c => `
+    <div class="p-2.5 rounded-lg bg-slate-800 border border-slate-700 flex items-center justify-between text-xs">
+      <div>
+        <div class="font-bold text-white">${c.nombre_corto} <span class="text-blue-400">(${c.trio})</span></div>
+        <div class="text-[11px] text-slate-400">${c.tracto} / ${c.semirremolque}</div>
+      </div>
+      <div class="text-right">
+        <div class="font-bold text-emerald-400">${c.hrs_ord.toFixed(0)}h / 180h</div>
+        <div class="text-[10px] text-slate-400">${c.dom_libres} dom. libres</div>
+      </div>
+    </div>
+  `).join("");
+}
+
+function renderMatriz() {
+  let html = `<thead><tr class="bg-slate-800 text-slate-200">
+    <th class="p-2 border border-slate-700 sticky-col min-w-[56px]">Trío</th>
+    <th class="p-2 border border-slate-700 sticky-col-2 min-w-[140px] text-left">Chofer</th>
+    <th class="p-2 border border-slate-700 sticky-col-3 min-w-[115px]">Tracto / Sem.</th>`;
+  for (const d of STATE.days) {
+    html += `<th class="p-1.5 border border-slate-700 text-center min-w-[52px] ${d.is_sunday ? "bg-slate-900 text-red-300" : ""}">
+      <div>${d.day}</div><div class="text-[10px] font-normal">${d.dow}</div>
+    </th>`;
+  }
+  html += `<th class="p-2 border border-slate-700 bg-blue-950">Viajes</th></tr></thead><tbody>`;
+
+  for (const a of STATE.art25) {
+    const sched = STATE.schedule[String(a.chofer_id)] || {};
+    html += `<tr>
+      <td class="p-1.5 border border-slate-800 text-center font-bold sticky-col">${a.trio}</td>
+      <td class="p-1.5 border border-slate-800 font-medium sticky-col-2 whitespace-nowrap">${a.nombre_corto}</td>
+      <td class="p-1.5 border border-slate-800 text-[10px] text-center sticky-col-3 whitespace-nowrap ${a.tracto === "PENDIENTE" ? "text-amber-300 font-bold" : "text-slate-300"}">${a.tracto}/${a.semirremolque}</td>`;
+    for (const d of STATE.days) {
+      const st = sched[d.date]?.estado_turno || "LIBRE";
+      const label = st === "RETORNO" ? "RET" : st === "LICENCIA" ? "LIC" : st === "VACACIONES" ? "VAC" : st;
+      html += `<td onclick="cycleStatus(${a.chofer_id}, '${d.date}', '${st}')" class="p-1 border border-slate-800 text-center cursor-pointer hover:opacity-80 select-none text-[10px] cell-${st}">${label}</td>`;
+    }
+    html += `<td class="p-1.5 border border-slate-800 text-center font-bold bg-slate-800">${a.viajes}</td></tr>`;
+  }
+
+  // Footer daily counts
+  html += `<tr class="bg-slate-800 font-bold"><td colspan="3" class="p-2 border border-slate-700 text-right sticky-col">CAMIONES A CARGAR (META ${STATE.params.meta_diaria})</td>`;
+  for (const d of STATE.days) {
+    const c = STATE.daily_counts[d.date].CARGA;
+    const isHoliday = STATE.params.feriado_navidad && d.date === "2026-12-25";
+    const ok = d.is_sunday || isHoliday || c >= STATE.params.meta_diaria;
+    html += `<td class="p-1.5 border border-slate-700 text-center ${ok ? "text-emerald-300" : "bg-red-900 text-red-100"}">${c}</td>`;
+  }
+  html += `<td class="p-1.5 border border-slate-700 text-center text-blue-300">${STATE.art25.reduce((s, x) => s + x.viajes, 0)}</td></tr></tbody>`;
+  document.getElementById("matrizTable").innerHTML = html;
+}
+
+function renderRetornos() {
+  let html = `<thead><tr class="bg-slate-800 text-slate-200">
+    <th class="p-2 border border-slate-700 sticky-col min-w-[56px]">Trío</th>
+    <th class="p-2 border border-slate-700 sticky-col-2 min-w-[140px] text-left">Chofer</th>
+    <th class="p-2 border border-slate-700 sticky-col-3 min-w-[115px]">Tracto</th>`;
+  for (const d of STATE.days) {
+    html += `<th class="p-1.5 border border-slate-700 text-center min-w-[54px] ${d.is_sunday ? "bg-slate-900 text-red-300" : ""}">
+      <div>${d.day}</div><div class="text-[10px] font-normal">${d.dow}</div>
+    </th>`;
+  }
+  html += `<th class="p-2 border border-slate-700 bg-orange-950">c/ Carga</th></tr></thead><tbody>`;
+
+  for (const a of STATE.art25) {
+    const sched = STATE.schedule[String(a.chofer_id)] || {};
+    html += `<tr>
+      <td class="p-1.5 border border-slate-800 text-center font-bold sticky-col">${a.trio}</td>
+      <td class="p-1.5 border border-slate-800 font-medium sticky-col-2 whitespace-nowrap">${a.nombre_corto}</td>
+      <td class="p-1.5 border border-slate-800 text-[10px] text-center sticky-col-3">${a.tracto}</td>`;
+    for (const d of STATE.days) {
+      const tr = sched[d.date]?.tipo_retorno || "-";
+      const cls = tr === "R-CARGA" ? "cell-R-CARGA" : tr === "R-VACIO" ? "cell-R-VACIO" : "cell-DASH";
+      html += `<td onclick="toggleRetorno(${a.chofer_id}, '${d.date}', '${tr}')" class="p-1 border border-slate-800 text-center cursor-pointer hover:opacity-80 select-none text-[10px] ${cls}">${tr === "R-CARGA" ? "CARGA" : tr === "R-VACIO" ? "VACÍO" : "-"}</td>`;
+    }
+    html += `<td class="p-1.5 border border-slate-800 text-center font-bold bg-slate-800 text-orange-300">${a.ret_carga}</td></tr>`;
+  }
+
+  html += `<tr class="bg-slate-800 font-bold"><td colspan="3" class="p-2 border border-slate-700 text-right sticky-col">RETORNOS CON CARGA (META 7–8)</td>`;
+  for (const d of STATE.days) {
+    const rc = STATE.daily_counts[d.date]["R-CARGA"];
+    const rv = STATE.daily_counts[d.date]["R-VACIO"];
+    const ok = (rc + rv === 0) || (rc >= 7 && rc <= 8);
+    html += `<td class="p-1.5 border border-slate-700 text-center ${ok ? "text-orange-300" : "bg-red-900 text-red-100"}">${rc}</td>`;
+  }
+  html += `<td class="p-1.5 border border-slate-700 text-center text-orange-300">${STATE.art25.reduce((s, x) => s + x.ret_carga, 0)}</td></tr></tbody>`;
+  document.getElementById("retornosTable").innerHTML = html;
+}
+
+function renderArt25() {
+  document.getElementById("art25Body").innerHTML = STATE.art25.map(a => `
+    <tr class="hover:bg-slate-800/60">
+      <td class="p-2 font-bold text-blue-300">${a.trio}</td>
+      <td class="p-2 font-medium text-white">${a.nombre_corto}</td>
+      <td class="p-2 text-slate-300 text-[11px]">${a.tracto} / ${a.semirremolque}</td>
+      <td class="p-2 text-center font-bold">${a.viajes}</td>
+      <td class="p-2 text-center">${a.hrs_cond.toFixed(1)} h</td>
+      <td class="p-2 text-center text-amber-300">${a.hrs_espera.toFixed(1)} h</td>
+      <td class="p-2 text-center">${a.hrs_aux.toFixed(1)} h</td>
+      <td class="p-2 text-center font-bold ${a.hrs_ord <= STATE.params.tope_ordinaria ? "text-white" : "text-red-400"}">${a.hrs_ord.toFixed(1)} h</td>
+      <td class="p-2 text-center font-semibold ${a.margen >= 0 ? "text-emerald-400" : "text-red-400"}">${a.margen >= 0 ? "+" : ""}${a.margen.toFixed(1)} h</td>
+      <td class="p-2 text-center ${a.dom_libres >= 2 ? "text-emerald-300" : "text-red-400 font-bold"}">${a.dom_libres}</td>
+      <td class="p-2 text-center">
+        <span class="px-2 py-0.5 rounded-full text-[10px] font-bold ${a.cumple ? "bg-emerald-900 text-emerald-200" : "bg-red-900 text-red-200"}">
+          ${a.cumple ? "CUMPLE" : "ALERTA"}
+        </span>
+      </td>
+    </tr>
+  `).join("");
+}
+
+function renderFlota() {
+  document.getElementById("flotaActiveBody").innerHTML = STATE.active_drivers.map(d => `
+    <tr class="hover:bg-slate-800/40">
+      <td class="p-2 font-bold text-blue-300">${d.trio}</td>
+      <td class="p-2 font-medium text-white whitespace-nowrap">${d.nombre_corto}<div class="text-[10px] text-slate-400">${d.nombre_completo}</div></td>
+      <td class="p-1.5"><input id="tr-${d.id}" value="${d.tracto}" class="w-24 bg-slate-800 border ${d.tracto === "PENDIENTE" ? "border-amber-500 text-amber-300" : "border-slate-700 text-white"} rounded px-2 py-1 text-xs uppercase font-bold"></td>
+      <td class="p-1.5"><input id="sm-${d.id}" value="${d.semirremolque}" class="w-24 bg-slate-800 border ${d.semirremolque === "PENDIENTE" ? "border-amber-500 text-amber-300" : "border-slate-700 text-white"} rounded px-2 py-1 text-xs uppercase font-bold"></td>
+      <td class="p-1.5"><input id="eq-${d.id}" value="${d.equipo}" class="w-20 bg-slate-800 border border-slate-700 rounded px-2 py-1 text-xs text-white uppercase"></td>
+      <td class="p-1.5"><input id="tl-${d.id}" value="${d.telefono}" class="w-24 bg-slate-800 border border-slate-700 rounded px-2 py-1 text-xs text-white"></td>
+      <td class="p-1.5"><input id="ob-${d.id}" value="${d.observaciones}" class="w-full min-w-[180px] bg-slate-800 border border-slate-700 rounded px-2 py-1 text-xs text-slate-200"></td>
+      <td class="p-1.5 text-center"><button onclick="saveDriver(${d.id})" class="bg-blue-700 hover:bg-blue-600 text-white text-[11px] font-bold px-2.5 py-1 rounded">Guardar</button></td>
+    </tr>
+  `).join("");
+
+  document.getElementById("flotaOtherBody").innerHTML = STATE.other_drivers.map(d => `
+    <tr>
+      <td class="p-2 font-bold ${d.trio === "RESERVA" ? "text-emerald-400" : "text-red-400"}">${d.trio}</td>
+      <td class="p-2 text-white font-medium">${d.nombre_corto} <span class="text-slate-400 text-[10px]">(${d.nombre_completo})</span></td>
+      <td class="p-2 font-bold text-slate-200">${d.tracto}</td>
+      <td class="p-2 font-bold text-slate-200">${d.semirremolque}</td>
+      <td class="p-2 text-slate-300">${d.equipo}</td>
+      <td class="p-2"><span class="px-2 py-0.5 rounded bg-slate-800 text-[10px] font-bold">${d.estado}</span></td>
+      <td class="p-2 text-slate-400">${d.observaciones}</td>
+    </tr>
+  `).join("");
+}
+
+function renderContingencies() {
+  document.getElementById("contingencyList").innerHTML = STATE.contingencies.map(c => `
+    <div class="p-3 rounded-lg bg-slate-800/70 border border-slate-700 text-xs">
+      <div class="flex justify-between items-center">
+        <span class="font-bold text-white">${c.chofer_afectado} <span class="text-amber-300">(${c.tipo})</span></span>
+        <span class="text-[10px] px-2 py-0.5 rounded bg-slate-700 text-slate-200">${c.fecha} • ${c.estado}</span>
+      </div>
+      <div class="text-slate-300 mt-1">${c.solucion}</div>
+      <div class="text-[11px] text-slate-400 mt-0.5">Unidad: ${c.unidad || "-"}</div>
+    </div>
+  `).join("");
+}
+
+async function cycleStatus(choferId, fecha, current) {
+  const next = CYCLE_STATUS[(CYCLE_STATUS.indexOf(current) + 1) % CYCLE_STATUS.length];
+  await fetch("/api/schedule/update", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ chofer_id: choferId, fecha, estado_turno: next })
+  });
+  await loadState();
+  showToast(`Turno actualizado a ${next} (${fecha})`);
+}
+
+async function toggleRetorno(choferId, fecha, current) {
+  if (current === "-") return;
+  const next = current === "R-CARGA" ? "R-VACIO" : "R-CARGA";
+  await fetch("/api/schedule/update", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ chofer_id: choferId, fecha, tipo_retorno: next })
+  });
+  await loadState();
+  showToast(`Retorno cambiado a ${next}`);
+}
+
+async function saveDriver(id) {
+  const payload = {
+    id,
+    tracto: document.getElementById("tr-" + id).value.toUpperCase(),
+    semirremolque: document.getElementById("sm-" + id).value.toUpperCase(),
+    equipo: document.getElementById("eq-" + id).value.toUpperCase(),
+    telefono: document.getElementById("tl-" + id).value,
+    observaciones: document.getElementById("ob-" + id).value,
+  };
+  await fetch("/api/driver/update", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload)
+  });
+  await loadState();
+  showToast("Datos de flota guardados en PostgreSQL");
+}
+
+async function toggleNavidad() {
+  const checked = document.getElementById("chkNavidad").checked;
+  await fetch("/api/params/update", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ feriado_navidad: checked })
+  });
+  await loadState();
+  showToast(checked ? "Feriado 25/12 activado (33/33 CUMPLE)" : "Feriado 25/12 desactivado");
+}
+
+async function submitContingency(e) {
+  e.preventDefault();
+  const payload = {
+    fecha: document.getElementById("cFecha").value,
+    tipo: document.getElementById("cTipo").value,
+    chofer_afectado: document.getElementById("cChofer").value,
+    unidad: document.getElementById("cUnidad").value,
+    solucion: document.getElementById("cSolucion").value,
+  };
+  await fetch("/api/contingency/add", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload)
+  });
+  e.target.reset();
+  await loadState();
+  showToast("Incidente registrado en bitácora");
+}
+
+async function syncGoogleSheets() {
+  const url = document.getElementById("gsUrl").value.trim();
+  const res = await fetch("/api/sync/google-sheets", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ url })
+  });
+  const data = await res.json();
+  if (data.ok) {
+    await loadState();
+    showToast(`Sincronizado: ${data.updated} choferes actualizados desde Google Sheets`);
+  } else {
+    showToast("Error: " + (data.error || "No se pudo leer el CSV"), true);
+  }
+}
+
+function copyWhatsAppReport() {
+  const cumple = STATE.art25.filter(x => x.cumple).length;
+  const maxOrd = Math.max(...STATE.art25.map(x => x.hrs_ord), 0);
+  const totalViajes = STATE.art25.reduce((s, x) => s + x.viajes, 0);
+  const txt = `*REPORTE TMS FLOTA — ${STATE.month}/${STATE.year}*\n` +
+    `• Dotación activa: 33 choferes (11 Tríos)\n` +
+    `• Despachos programados: ${totalViajes}\n` +
+    `• Cumplimiento Art. 25 bis: ${cumple}/33 (Máx. ${maxOrd.toFixed(1)}h / 180h)\n` +
+    `• Alertas activas: ${STATE.alerts.length}\n` +
+    `• Feriado 25/12: ${STATE.params.feriado_navidad ? "Aplicado" : "No aplicado"}`;
+  navigator.clipboard.writeText(txt).then(() => showToast("Reporte copiado para pegar en WhatsApp"));
+}
+
+loadState();
+</script>
+</body>
+</html>
