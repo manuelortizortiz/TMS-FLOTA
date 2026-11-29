@@ -3,18 +3,36 @@ import io
 import csv
 import calendar
 import datetime
+import urllib.parse
 import requests
 from flask import Flask, render_template, request, jsonify, Response
 from flask_sqlalchemy import SQLAlchemy
 
 app = Flask(__name__)
 
-# Configuración de Base de Datos (PostgreSQL en Coolify o SQLite local por defecto)
-db_url = os.environ.get("DATABASE_URL", "sqlite:///tms_local.db")
-if db_url.startswith("postgres://"):
-    db_url = db_url.replace("postgres://", "postgresql://", 1)
 
-app.config["SQLALCHEMY_DATABASE_URI"] = db_url
+def build_db_uri() -> str:
+    raw = (os.environ.get("DATABASE_URL") or "").strip().strip('"').strip("'")
+    if raw.startswith("DATABASE_URL="):
+        raw = raw[len("DATABASE_URL="):].strip().strip('"').strip("'")
+    if not raw or set(raw) <= {".", "•", "*"} or "://" not in raw:
+        print(f"[TMS-DB] DATABASE_URL vacía o con formato inválido (len={len(raw)}). Usando respaldo SQLite local.", flush=True)
+        return "sqlite:///tms_local.db"
+    if raw.startswith("postgres://"):
+        raw = "postgresql://" + raw[len("postgres://"):]
+    if "@" in raw:
+        scheme, rest = raw.split("://", 1)
+        creds, host_part = rest.rsplit("@", 1)
+        if ":" in creds:
+            user, pwd = creds.split(":", 1)
+            pwd_safe = urllib.parse.quote(urllib.parse.unquote(pwd), safe="")
+            safe_uri = f"{scheme}://{user}:{pwd_safe}@{host_part}"
+            print(f"[TMS-DB] Conectando a {scheme}://{user}:***@{host_part}", flush=True)
+            return safe_uri
+    return raw
+
+
+app.config["SQLALCHEMY_DATABASE_URI"] = build_db_uri()
 app.config["SQLALCHEMY_TRACK_MODIFICATIONS"] = False
 app.config["SECRET_KEY"] = os.environ.get("SECRET_KEY", "tms-flota-art25bis-2026")
 
