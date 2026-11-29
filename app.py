@@ -7,8 +7,24 @@ import urllib.parse
 import requests
 from flask import Flask, render_template, request, jsonify, Response
 from flask_sqlalchemy import SQLAlchemy
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 app = Flask(__name__)
+
+
+def detect_pg_driver() -> str:
+    try:
+        import psycopg  # noqa: F401
+        return "postgresql+psycopg"
+    except ImportError:
+        pass
+    try:
+        import psycopg2  # noqa: F401
+        return "postgresql+psycopg2"
+    except ImportError:
+        pass
+    return "postgresql"
 
 
 def build_db_uri() -> str:
@@ -18,8 +34,11 @@ def build_db_uri() -> str:
     if not raw or set(raw) <= {".", "•", "*"} or "://" not in raw:
         print(f"[TMS-DB] DATABASE_URL inválida (len={len(raw)}, prefix={raw[:12]!r}). Usando respaldo SQLite local.", flush=True)
         return "sqlite:///tms_local.db"
+    pg_scheme = detect_pg_driver()
     if raw.startswith("postgres://"):
-        raw = "postgresql://" + raw[len("postgres://"):]
+        raw = f"{pg_scheme}://" + raw[len("postgres://"):]
+    elif raw.startswith("postgresql://"):
+        raw = f"{pg_scheme}://" + raw[len("postgresql://"):]
     if "@" in raw:
         scheme, rest = raw.split("://", 1)
         creds, host_part = rest.rsplit("@", 1)
@@ -683,7 +702,7 @@ def get_default_status(trio_code: str, d: datetime.date, feriado_navidad: bool =
 
 
 def ensure_month_schedule(year: int, month: int):
-    """Genera y persiste automáticamente el mes solicitado si aún no existe en BD."""
+    """Genera y persiste automáticamente el mes solicitado de forma segura ante concurrencia."""
     num_days = calendar.monthrange(year, month)[1]
     start_d = datetime.date(year, month, 1)
     end_d = datetime.date(year, month, num_days)
@@ -705,7 +724,7 @@ def ensure_month_schedule(year: int, month: int):
 
     loaded_counts = {drv.id: 0 for drv in active_drivers}
     ret_day_cnt = 0
-    rows_to_add = []
+    dicts_to_add = []
 
     for day in range(1, num_days + 1):
         d = datetime.date(year, month, day)
@@ -727,74 +746,104 @@ def ensure_month_schedule(year: int, month: int):
                 tr = "R-CARGA" if drv.id in chosen_loaded else "R-VACIO"
             else:
                 tr = "-"
-            rows_to_add.append(ProgramacionDiaria(
-                fecha=d,
-                chofer_id=drv.id,
-                estado_turno=st,
-                tipo_retorno=tr,
-            ))
+            dicts_to_add.append({
+                "fecha": d,
+                "chofer_id": drv.id,
+                "estado_turno": st,
+                "tipo_retorno": tr,
+                "hora_presentacion": "",
+                "destino": "",
+            })
 
-    db.session.bulk_save_objects(rows_to_add)
-    db.session.commit()
+    if not dicts_to_add:
+        return
+
+    try:
+        if db.engine.dialect.name == "postgresql":
+            stmt = pg_insert(ProgramacionDiaria.__table__).values(dicts_to_add)
+            stmt = stmt.on_conflict_do_nothing(index_elements=["fecha", "chofer_id"])
+            db.session.execute(stmt)
+        else:
+            db.session.bulk_insert_mappings(ProgramacionDiaria, dicts_to_add)
+        db.session.commit()
+    except IntegrityError:
+        db.session.rollback()
 
 
 def seed_database():
-    if ParametrosLegales.query.count() == 0:
-        db.session.add(ParametrosLegales())
-        db.session.commit()
+    try:
+        if ParametrosLegales.query.count() == 0:
+            db.session.add(ParametrosLegales())
+            db.session.commit()
+    except IntegrityError:
+        db.session.rollback()
 
-    if Chofer.query.count() == 0:
-        for item in SEED_DRIVERS:
-            db.session.add(Chofer(**item))
-        db.session.commit()
+    try:
+        if Chofer.query.count() == 0:
+            if db.engine.dialect.name == "postgresql":
+                stmt = pg_insert(Chofer.__table__).values(SEED_DRIVERS)
+                stmt = stmt.on_conflict_do_nothing(index_elements=["codigo"])
+                db.session.execute(stmt)
+            else:
+                for item in SEED_DRIVERS:
+                    db.session.add(Chofer(**item))
+            db.session.commit()
+    except IntegrityError:
+        db.session.rollback()
 
-    if BitacoraContingencia.query.count() == 0:
-        initial_logs = [
-            BitacoraContingencia(
-                fecha=datetime.date(2026, 11, 29),
-                tipo="Licencia Médica",
-                chofer_afectado="V. CID",
-                unidad="HTSR61 / HGKX81",
-                solucion="Reestructuración a 11 Tríos (33 activos); Rampla pasa a reserva",
-                estado="Abierto",
-                observaciones="Licencia médica indefinida",
-            ),
-            BitacoraContingencia(
-                fecha=datetime.date(2026, 11, 29),
-                tipo="Licencia Médica",
-                chofer_afectado="L. BECERRA",
-                unidad="PCFZ20 / KDJH44",
-                solucion="Reestructuración a 11 Tríos (33 activos); Rampla pasa a reserva",
-                estado="Abierto",
-                observaciones="Licencia médica indefinida",
-            ),
-            BitacoraContingencia(
-                fecha=datetime.date(2026, 11, 29),
-                tipo="Licencia Médica",
-                chofer_afectado="E. MORALES",
-                unidad="Pendiente",
-                solucion="Reemplazado en T02 por D. ROMERO (PJJT52 / PWYV75)",
-                estado="En Gestión",
-                observaciones="Mantiene cobertura 15/día con 33 activos",
-            ),
-            BitacoraContingencia(
-                fecha=datetime.date(2026, 11, 29),
-                tipo="Vacante",
-                chofer_afectado="VACANTE (Despedido)",
-                unidad="Por confirmar",
-                solucion="Iniciar reclutamiento para recuperar colchón de dotación",
-                estado="En Gestión",
-                observaciones="Prioridad contratar reemplazo para volver a 12 Tríos",
-            ),
-        ]
-        db.session.bulk_save_objects(initial_logs)
-        db.session.commit()
+    try:
+        if BitacoraContingencia.query.count() == 0:
+            initial_logs = [
+                BitacoraContingencia(
+                    fecha=datetime.date(2026, 11, 29),
+                    tipo="Licencia Médica",
+                    chofer_afectado="V. CID",
+                    unidad="HTSR61 / HGKX81",
+                    solucion="Reestructuración a 11 Tríos (33 activos); Rampla pasa a reserva",
+                    estado="Abierto",
+                    observaciones="Licencia médica indefinida",
+                ),
+                BitacoraContingencia(
+                    fecha=datetime.date(2026, 11, 29),
+                    tipo="Licencia Médica",
+                    chofer_afectado="L. BECERRA",
+                    unidad="PCFZ20 / KDJH44",
+                    solucion="Reestructuración a 11 Tríos (33 activos); Rampla pasa a reserva",
+                    estado="Abierto",
+                    observaciones="Licencia médica indefinida",
+                ),
+                BitacoraContingencia(
+                    fecha=datetime.date(2026, 11, 29),
+                    tipo="Licencia Médica",
+                    chofer_afectado="E. MORALES",
+                    unidad="Pendiente",
+                    solucion="Reemplazado en T02 por D. ROMERO (PJJT52 / PWYV75)",
+                    estado="En Gestión",
+                    observaciones="Mantiene cobertura 15/día con 33 activos",
+                ),
+                BitacoraContingencia(
+                    fecha=datetime.date(2026, 11, 29),
+                    tipo="Vacante",
+                    chofer_afectado="VACANTE (Despedido)",
+                    unidad="Por confirmar",
+                    solucion="Iniciar reclutamiento para recuperar colchón de dotación",
+                    estado="En Gestión",
+                    observaciones="Prioridad contratar reemplazo para volver a 12 Tríos",
+                ),
+            ]
+            db.session.bulk_save_objects(initial_logs)
+            db.session.commit()
+    except IntegrityError:
+        db.session.rollback()
 
     ensure_month_schedule(2026, 12)
 
 
 with app.app_context():
-    db.create_all()
+    try:
+        db.create_all()
+    except IntegrityError:
+        db.session.rollback()
     seed_database()
 
 
