@@ -16,7 +16,7 @@ def build_db_uri() -> str:
     if raw.startswith("DATABASE_URL="):
         raw = raw[len("DATABASE_URL="):].strip().strip('"').strip("'")
     if not raw or set(raw) <= {".", "•", "*"} or "://" not in raw:
-        print(f"[TMS-DB] DATABASE_URL vacía o con formato inválido (len={len(raw)}). Usando respaldo SQLite local.", flush=True)
+        print(f"[TMS-DB] DATABASE_URL inválida (len={len(raw)}, prefix={raw[:12]!r}). Usando respaldo SQLite local.", flush=True)
         return "sqlite:///tms_local.db"
     if raw.startswith("postgres://"):
         raw = "postgresql://" + raw[len("postgres://"):]
@@ -299,7 +299,7 @@ SEED_DRIVERS = [
         "tracto": "WBGF70",
         "semirremolque": "PXFJ25",
         "equipo": "CORTINA",
-        "tara": null,
+        "tara": None,
         "telefono": "951417468",
         "estado": "Activo",
         "observaciones": "Lunes 30/11 08:05 (San Antonio DYC)"
@@ -481,7 +481,7 @@ SEED_DRIVERS = [
         "tracto": "PENDIENTE",
         "semirremolque": "PENDIENTE",
         "equipo": "PENDIENTE",
-        "tara": null,
+        "tara": None,
         "telefono": "",
         "estado": "Activo",
         "observaciones": "Chofer nuevo — DISPONIBLE en San Javier -> Lun libre, carga Mar 01/12 (patente por agregar)"
@@ -611,7 +611,7 @@ SEED_DRIVERS = [
         "tracto": "SIN ASIGNAR",
         "semirremolque": "SIN ASIGNAR",
         "equipo": "-",
-        "tara": null,
+        "tara": None,
         "telefono": "",
         "estado": "Despedido",
         "observaciones": "Cupo vacante por despido — prioridad contratar reemplazo"
