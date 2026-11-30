@@ -42,10 +42,10 @@ app.config["JSON_AS_ASCII"] = False
 db = SQLAlchemy(app)
 
 # ==============================================================================
-# PARÁMETROS LEGALES Y OPERACIONALES (ART. 25 BIS CHILE)
+# PARÁMETROS LEGALES Y OPERACIONALES (JORNADA LABORAL TRANSPORTE)
 # ==============================================================================
 MAX_CONDUCCION_DIA = 10.0       # Máximo 10,0 h conducción diaria
-MAX_CONDUCCION_MES = 180.0      # Máximo 180,0 h conducción mensual (Art. 25 bis)
+MAX_CONDUCCION_MES = 180.0      # Máximo 180,0 h conducción mensual (Jornada)
 MAX_ESPERA_MES = 88.0           # Máximo 88,0 h espera mensual (separada de las 180 h)
 TRAMO_CONTINUO_MAX = 5.0        # Máximo 5,0 h continuas sin descanso
 DESCANSO_CADA_5H = 2.0          # Descanso mínimo de 2,0 h cada 5,0 h conducidas
@@ -869,7 +869,7 @@ def auditar_y_cruzar_drive(choferes_db, progs_db, year: int, month: int, persist
 
 
 # ==============================================================================
-# CÁLCULO OPERACIONAL Y ART. 25 BIS
+# CÁLCULO OPERACIONAL Y JORNADA
 # ==============================================================================
 def normalizar_ausencia(estado_raw: str):
     if not estado_raw:
@@ -1015,7 +1015,7 @@ def evaluar_conductor_mes(chofer: Chofer, year: int, month: int, prog_map: dict,
             if h_cond > MAX_CONDUCCION_DIA:
                 alertas.append({
                     "nivel": "CRITICA",
-                    "categoria": "Jornada Art. 25 bis",
+                    "categoria": "Control de Jornada",
                     "tipo": "EXCESO_DIARIO_10H",
                     "conductor": nombre_full,
                     "trio": chofer.trio,
@@ -1050,7 +1050,7 @@ def evaluar_conductor_mes(chofer: Chofer, year: int, month: int, prog_map: dict,
     if round(total_conduccion, 2) > MAX_CONDUCCION_MES:
         alertas.append({
             "nivel": "CRITICA",
-            "categoria": "Jornada Art. 25 bis",
+            "categoria": "Control de Jornada",
             "tipo": "EXCESO_MENSUAL_180H",
             "conductor": nombre_full,
             "trio": chofer.trio,
@@ -1061,7 +1061,7 @@ def evaluar_conductor_mes(chofer: Chofer, year: int, month: int, prog_map: dict,
     if round(total_espera, 2) > MAX_ESPERA_MES:
         alertas.append({
             "nivel": "ALTA",
-            "categoria": "Jornada Art. 25 bis",
+            "categoria": "Control de Jornada",
             "tipo": "EXCESO_ESPERA_88H",
             "conductor": nombre_full,
             "trio": chofer.trio,
@@ -1447,6 +1447,39 @@ def api_drive_sync():
         }), 200
 
 
+@app.route("/api/gps/sync", methods=["POST"])
+def api_gps_sync():
+    """
+    Endpoint receptor para telemetría GPS (DS Solution):
+    Acepta lista de registros JSON [{patente, fecha, horas_conduccion, horas_espera, horas_descanso, max_tramo_continuo, estado}]
+    y actualiza ProgramacionDiaria en PostgreSQL.
+    """
+    payload = request.get_json(force=True) or {}
+    eventos = payload.get("registros", [])
+    choferes = {normalizar_patente(c.tracto): c for c in Chofer.query.all() if c.tracto}
+    actualizados = 0
+    for ev in eventos:
+        pat = normalizar_patente(ev.get("patente", ""))
+        ch = choferes.get(pat)
+        f_iso = parsear_fecha_iso(ev.get("fecha", ""))
+        if not ch or not f_iso:
+            continue
+        f_dt = date.fromisoformat(f_iso)
+        p = ProgramacionDiaria.query.filter_by(chofer_id=ch.id, fecha=f_dt).first()
+        if not p:
+            p = ProgramacionDiaria(chofer_id=ch.id, fecha=f_dt)
+            db.session.add(p)
+        if not normalizar_ausencia(p.estado_turno):
+            p.estado_turno = ev.get("estado") or ("EN RUTA" if float(ev.get("horas_conduccion", 0)) > 0 else "LIBRE")
+        p.horas_conduccion = float(ev.get("horas_conduccion", p.horas_conduccion or 0.0))
+        p.horas_espera = float(ev.get("horas_espera", p.horas_espera or 0.0))
+        p.horas_descanso = float(ev.get("horas_descanso", p.horas_descanso or 0.0))
+        p.max_tramo_continuo = float(ev.get("max_tramo_continuo", min(p.horas_conduccion, 5.0)))
+        actualizados += 1
+    db.session.commit()
+    return jsonify({"status": "ok", "actualizados": actualizados})
+
+
 @app.route("/api/reemplazos")
 def recomendar_reemplazos():
     fecha_str = request.args.get("fecha", date.today().isoformat())
@@ -1503,7 +1536,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>TMS Pro — Gestión de Flota & Cumplimiento Art. 25 bis</title>
+  <title>TMS Pro — Gestión de Flota & Cumplimiento Jornada</title>
   <link href="https://fonts.googleapis.com/css2?family=Roboto:wght@400;500;700;900&display=swap" rel="stylesheet">
   <style>
     :root {
@@ -1602,7 +1635,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       <div class="logo-box">TMS PRO</div>
       <div>
         <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
-          <span style="font-size:18px;font-weight:900;">Control Operacional Flota CMPC</span>
+          <span style="font-size:18px;font-weight:900;">Coordinación de Hoy</span>
           <span class="live-pill" id="livePill" onclick="toggleAutoRefresh()" style="cursor:pointer;" title="Clic para activar/pausar actualización automática cada 60s">
             <span class="pulse-dot"></span> <span id="liveText">AUTO-ACTUALIZACIÓN ON</span>
           </span>
@@ -1624,11 +1657,11 @@ HTML_TEMPLATE = """<!DOCTYPE html>
 
   <div class="container">
     <div class="tabs">
-      <button class="tab active" onclick="verTab('hoy', this)">1. Coordinación Hoy & Sábado</button>
-      <button class="tab" onclick="verTab('matriz', this)">2. Programación 11 Tríos</button>
-      <button class="tab" onclick="verTab('art25', this)">3. Art. 25 bis, Viáticos & Feriados</button>
-      <button class="tab" onclick="verTab('flota', this)">4. Flota & Nombres Completos</button>
-      <button class="tab" onclick="verTab('drive', this)">5. Auditoría Drive & Contingencias</button>
+      <button class="tab active" onclick="verTab('hoy', this)">Coordinación</button>
+      <button class="tab" onclick="verTab('matriz', this)">Programación</button>
+      <button class="tab" onclick="verTab('art25', this)">Viáticos y Feriados</button>
+      <button class="tab" onclick="verTab('flota', this)">Flota</button>
+      <button class="tab" onclick="verTab('drive', this)">Contingencias</button>
     </div>
 
     <div class="kpis" id="kpiContainer"></div>
@@ -1687,14 +1720,14 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       </div>
     </div>
 
-    <!-- TAB 2: MATRIZ MENSUAL -->
+    <!-- TAB 2: MATRIZ MENSUAL CON BOTONES CLIQUEABLES -->
     <div id="tab-matriz" class="panel hidden">
       <div class="panel-hdr">
         <div>
-          <h3 class="panel-title">Malla Mensual — 11 Tríos & Ausencias</h3>
-          <div style="font-size:12px;color:var(--muted);">Haz clic en cualquier día para asignar Ruta, Retorno, Libre o Ausencia ($11.000/día).</div>
+          <h3 class="panel-title">Programación Mensual — 11 Tríos</h3>
+          <div style="font-size:12px;color:var(--muted);">Elige un botón de acción rápida arriba y haz clic directo en cualquier celda (sin escribir), o usa Ficha Detallada.</div>
         </div>
-        <div style="display:flex;gap:8px;flex-wrap:wrap;">
+        <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
           <select id="filtroTrioMatriz" onchange="renderMatriz()">
             <option value="TODOS">Todos los Tríos</option>
           </select>
@@ -1702,12 +1735,24 @@ HTML_TEMPLATE = """<!DOCTYPE html>
           <button onclick="agregarFeriado()">+ Feriado ($40k)</button>
         </div>
       </div>
+      <div id="paletaEstados" style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:12px;padding:10px;background:var(--surface2);border:1px solid var(--border);border-radius:10px;align-items:center;">
+        <span style="font-size:11.5px;color:var(--muted);font-weight:700;margin-right:4px;">CLIC RÁPIDO:</span>
+        <button type="button" class="pal-btn" data-est="MODAL" onclick="seleccionarPincel('MODAL', this)" style="outline:2px solid #fff;background:rgba(249,115,22,.18);color:#fb923c;">Ficha Detallada</button>
+        <button type="button" class="pal-btn" data-est="EN RUTA" onclick="seleccionarPincel('EN RUTA', this)" style="background:rgba(59,130,246,.2);color:#60a5fa;">En Ruta (10h)</button>
+        <button type="button" class="pal-btn" data-est="RETORNO" onclick="seleccionarPincel('RETORNO', this)" style="background:rgba(249,115,22,.2);color:#fb923c;">Retorno (5h)</button>
+        <button type="button" class="pal-btn" data-est="CARGA" onclick="seleccionarPincel('CARGA', this)" style="background:rgba(16,185,129,.2);color:#34d399;">Carga (5h)</button>
+        <button type="button" class="pal-btn" data-est="LIBRE" onclick="seleccionarPincel('LIBRE', this)" style="background:rgba(148,163,184,.15);color:#cbd5e1;">Libre</button>
+        <button type="button" class="pal-btn" data-est="Permiso" onclick="seleccionarPincel('Permiso', this)" style="background:rgba(239,68,68,.2);color:#f87171;">Permiso</button>
+        <button type="button" class="pal-btn" data-est="Licencia Médica" onclick="seleccionarPincel('Licencia Médica', this)" style="background:rgba(239,68,68,.2);color:#f87171;">Licencia</button>
+        <button type="button" class="pal-btn" data-est="Vacaciones" onclick="seleccionarPincel('Vacaciones', this)" style="background:rgba(239,68,68,.2);color:#f87171;">Vacaciones</button>
+        <button type="button" class="pal-btn" data-est="Taller" onclick="seleccionarPincel('Taller', this)" style="background:rgba(239,68,68,.2);color:#f87171;">Taller</button>
+      </div>
       <div id="matrizWrap"></div>
     </div>
 
-    <!-- TAB 3: ART. 25 BIS -->
+    <!-- TAB 3: JORNADA -->
     <div id="tab-art25" class="panel hidden">
-      <h3 class="panel-title" style="margin-bottom:12px;">Control Mensual Art. 25 bis — Conducción (180h), Espera (88h), Viáticos ($11k) y Feriados ($40k)</h3>
+      <h3 class="panel-title" style="margin-bottom:12px;">Control Mensual Jornada — Conducción (180h), Espera (88h), Viáticos ($11k) y Feriados ($40k)</h3>
       <table>
         <thead>
           <tr>
@@ -1752,32 +1797,43 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     </div>
   </div>
 
-  <!-- MODAL EDICIÓN RÁPIDA DE TURNO -->
+  <!-- MODAL EDICIÓN CLIC-RÁPIDO DE TURNO -->
   <div id="modalTurno" class="modal-bg hidden" onclick="if(event.target===this)cerrarModal()">
-    <div class="modal">
-      <h3 style="margin-top:0;" id="modalTitulo">Editar Turno</h3>
+    <div class="modal" style="width:450px;">
+      <h3 style="margin-top:0;" id="modalTitulo">Asignar Turno</h3>
       <div class="form-row">
-        <label>Estado Operativo / Ausencia</label>
-        <select id="mEstado" onchange="ajustarHorasDefecto()">
-          <option value="EN RUTA">EN RUTA (10h conducción / 4h espera)</option>
-          <option value="RETORNO">RETORNO (5h conducción / 2h espera)</option>
-          <option value="CARGA">CARGA / IDA (5h conducción / 2h espera)</option>
-          <option value="LIBRE">LIBRE</option>
-          <option value="Permiso">Permiso (-$11.000 viático)</option>
-          <option value="Licencia Médica">Licencia Médica (-$11.000 viático)</option>
-          <option value="Vacaciones">Vacaciones (-$11.000 viático)</option>
-          <option value="Taller">Taller (-$11.000 viático)</option>
-          <option value="Otro">Otro (-$11.000 viático)</option>
-        </select>
+        <label>1. Haz clic en el estado</label>
+        <div id="modalEstadoBtns" style="display:grid;grid-template-columns:repeat(3,1fr);gap:6px;">
+          <button type="button" class="m-chip" data-val="EN RUTA" onclick="setModalEstado('EN RUTA')">En Ruta (10h)</button>
+          <button type="button" class="m-chip" data-val="RETORNO" onclick="setModalEstado('RETORNO')">Retorno (5h)</button>
+          <button type="button" class="m-chip" data-val="CARGA" onclick="setModalEstado('CARGA')">Carga (5h)</button>
+          <button type="button" class="m-chip" data-val="LIBRE" onclick="setModalEstado('LIBRE')">Libre</button>
+          <button type="button" class="m-chip" data-val="Permiso" onclick="setModalEstado('Permiso')">Permiso</button>
+          <button type="button" class="m-chip" data-val="Licencia Médica" onclick="setModalEstado('Licencia Médica')">Licencia</button>
+          <button type="button" class="m-chip" data-val="Vacaciones" onclick="setModalEstado('Vacaciones')">Vacaciones</button>
+          <button type="button" class="m-chip" data-val="Taller" onclick="setModalEstado('Taller')">Taller</button>
+          <button type="button" class="m-chip" data-val="Otro" onclick="setModalEstado('Otro')">Otro</button>
+        </div>
+        <input type="hidden" id="mEstado" value="EN RUTA" />
       </div>
-      <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">
-        <div class="form-row"><label>Horas Conducción (máx 10)</label><input type="number" step="0.5" id="mHCond"></div>
-        <div class="form-row"><label>Horas Espera</label><input type="number" step="0.5" id="mHEsp"></div>
-        <div class="form-row"><label>Horas Descanso</label><input type="number" step="0.5" id="mHDesc"></div>
-        <div class="form-row"><label>OT / Planilla</label><input type="text" id="mOt"></div>
+      <div class="form-row">
+        <label>2. Destino rápido (clic para seleccionar)</label>
+        <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:6px;">
+          <button type="button" class="cell-btn lib" onclick="document.getElementById('mDestino').value='San Antonio'">San Antonio</button>
+          <button type="button" class="cell-btn lib" onclick="document.getElementById('mDestino').value='Valparaíso'">Valparaíso</button>
+          <button type="button" class="cell-btn lib" onclick="document.getElementById('mDestino').value='Santiago'">Santiago</button>
+          <button type="button" class="cell-btn lib" onclick="document.getElementById('mDestino').value='Talcahuano / Coronel'">Coronel</button>
+          <button type="button" class="cell-btn lib" onclick="document.getElementById('mDestino').value='Maule / Planta'">Maule</button>
+        </div>
+        <input type="text" id="mDestino" placeholder="Opcional: otro destino..." />
       </div>
-      <div class="form-row"><label>Destino / Ruta</label><input type="text" id="mDestino"></div>
-      <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:14px;">
+      <div style="display:grid;grid-template-columns:1fr 1fr 1fr 1fr;gap:6px;">
+        <div class="form-row"><label>Cond. (h)</label><input type="number" step="0.5" id="mHCond"></div>
+        <div class="form-row"><label>Espera (h)</label><input type="number" step="0.5" id="mHEsp"></div>
+        <div class="form-row"><label>Desc. (h)</label><input type="number" step="0.5" id="mHDesc"></div>
+        <div class="form-row"><label>OT</label><input type="text" id="mOt"></div>
+      </div>
+      <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:12px;">
         <button onclick="cerrarModal()">Cancelar</button>
         <button class="btn-accent" onclick="guardarModalTurno()">Guardar Turno</button>
       </div>
@@ -1788,6 +1844,17 @@ HTML_TEMPLATE = """<!DOCTYPE html>
 let DATA = null;
 let MODAL_CTX = null;
 let AUTO_REFRESH = true;
+let PINCEL_ACTUAL = 'MODAL';
+
+function seleccionarPincel(est, btn) {
+  PINCEL_ACTUAL = est;
+  document.querySelectorAll('.pal-btn').forEach(b => {
+    b.style.outline = 'none';
+    b.style.boxShadow = 'none';
+  });
+  btn.style.outline = '2px solid #fff';
+  btn.style.boxShadow = '0 0 10px rgba(255,255,255,.35)';
+}
 
 function toggleAutoRefresh() {
   AUTO_REFRESH = !AUTO_REFRESH;
@@ -1851,7 +1918,7 @@ function renderKPIs() {
     <div class="kpi" style="--kpi-color:#3b82f6;"><div class="kpi-title">En Ruta Hoy (${DATA.fecha_foco_cl})</div><div class="kpi-val" style="color:#60a5fa;">${k.en_ruta_hoy}</div><div class="kpi-sub">${k.libres_hoy} libres • ${k.ausentes_hoy} ausentes</div></div>
     <div class="kpi" style="--kpi-color:#f97316;"><div class="kpi-title">Viajaron Sábado (${DATA.fecha_sabado_cl})</div><div class="kpi-val" style="color:#fb923c;">${k.viajaron_sabado}</div><div class="kpi-sub">Turnos registrados sábado</div></div>
     <div class="kpi" style="--kpi-color:#06b6d4;"><div class="kpi-title">Despachos del Mes</div><div class="kpi-val" style="color:#38bdf8;">${k.despachos_mes}</div><div class="kpi-sub">Meta: 15/día Lun-Sáb</div></div>
-    <div class="kpi" style="--kpi-color:#10b981;"><div class="kpi-title">Cumplen Art. 25 bis</div><div class="kpi-val" style="color:${k.sobre_tope?'#fbbf24':'#34d399'};">${k.cumplen_art25}/${k.total_activos}</div><div class="kpi-sub">Máx: ${k.max_conduccion}h / 180h</div></div>
+    <div class="kpi" style="--kpi-color:#10b981;"><div class="kpi-title">Cumplimiento Jornada</div><div class="kpi-val" style="color:${k.sobre_tope?'#fbbf24':'#34d399'};">${k.cumplen_art25}/${k.total_activos}</div><div class="kpi-sub">Máx: ${k.max_conduccion}h / 180h</div></div>
     <div class="kpi" style="--kpi-color:#8b5cf6;"><div class="kpi-title">Bono Feriados ($40k)</div><div class="kpi-val" style="color:#34d399;">$${k.total_bono_feriados.toLocaleString('es-CL')}</div><div class="kpi-sub">Viáticos desc: -$${k.total_viaticos_descontados.toLocaleString('es-CL')}</div></div>
   `;
 }
@@ -1903,7 +1970,7 @@ function renderAlertasOrganicas() {
   const visibles = DATA.alertas.filter(a => a.tipo !== 'PATENTE_PENDIENTE');
   document.getElementById('alertCount').textContent = visibles.length;
   if (!visibles.length) {
-    document.getElementById('alertList').innerHTML = '<div class="badge ok">Operación en cumplimiento — Sin alertas Art. 25 bis</div>';
+    document.getElementById('alertList').innerHTML = '<div class="badge ok">Operación en cumplimiento — Sin alertas activas</div>';
     return;
   }
   const grupos = {};
@@ -1971,7 +2038,7 @@ function renderMatriz() {
         cls = d.estado.toUpperCase().includes('RETORNO') ? 'ret' : 'ruta';
         lbl = d.estado.toUpperCase().includes('RETORNO') ? 'RET' : 'RUTA';
       }
-      return `<td style="text-align:center;padding:4px;"><button class="cell-btn ${cls}" title="${d.fecha_cl}: ${d.estado} ${d.destino}" onclick="abrirModal(${m.chofer_id},'${m.nombre.replace(/'/g,"\\'")}','${d.fecha}','${d.fecha_cl}','${d.estado}',${d.horas_conduccion},${d.horas_espera},${d.horas_descanso},'${d.ot}','${d.destino.replace(/'/g,"\\'")}')">${lbl}</button></td>`;
+      return `<td style="text-align:center;padding:4px;"><button class="cell-btn ${cls}" title="${d.fecha_cl}: ${d.estado} ${d.destino}" onclick="clicCeldaMatriz(${m.chofer_id},'${m.nombre.replace(/'/g,"\\'")}','${d.fecha}','${d.fecha_cl}','${d.estado}',${d.horas_conduccion},${d.horas_espera},${d.horas_descanso},'${d.ot}','${d.destino.replace(/'/g,"\\'")}')">${lbl}</button></td>`;
     }).join('');
     return `<tr><td class="sticky-col"><span class="trio-tag">${m.trio}</span></td><td class="sticky-col-2"><strong>${m.nombre}</strong></td>${tds}</tr>`;
   }).join('');
@@ -1979,14 +2046,46 @@ function renderMatriz() {
   document.getElementById('matrizWrap').innerHTML = `<table><thead><tr><th class="sticky-col">Trío</th><th class="sticky-col-2">Conductor</th>${diasHdr}</tr></thead><tbody>${rows}</tbody></table>`;
 }
 
+async function clicCeldaMatriz(choferId, nombre, fechaIso, fechaCl, estado, hCond, hEsp, hDesc, ot, destino) {
+  if (PINCEL_ACTUAL !== 'MODAL') {
+    const est = PINCEL_ACTUAL;
+    let hc = 0, he = 0, hd = 0;
+    if (est === 'EN RUTA') { hc = 10; he = 4; hd = 4; }
+    else if (est === 'RETORNO' || est === 'CARGA') { hc = 5; he = 2; hd = 2; }
+    await fetch('/api/turno', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({
+        chofer_id: choferId, fecha: fechaIso, estado: est,
+        horas_conduccion: hc, horas_espera: he, horas_descanso: hd
+      })
+    });
+    cargarTodo();
+    return;
+  }
+  abrirModal(choferId, nombre, fechaIso, fechaCl, estado, hCond, hEsp, hDesc, ot, destino);
+}
+
+function setModalEstado(est) {
+  document.getElementById('mEstado').value = est;
+  document.querySelectorAll('.m-chip').forEach(b => {
+    const activo = b.dataset.val === est;
+    b.style.background = activo ? 'var(--accent)' : 'var(--surface2)';
+    b.style.color = activo ? '#fff' : 'var(--text)';
+    b.style.borderColor = activo ? 'var(--accent)' : 'var(--border)';
+  });
+  ajustarHorasDefecto();
+}
+
 function abrirModal(choferId, nombre, fechaIso, fechaCl, estado, hCond, hEsp, hDesc, ot, destino) {
   MODAL_CTX = { chofer_id: choferId, fecha: fechaIso };
   document.getElementById('modalTitulo').textContent = `${nombre} — ${fechaCl}`;
-  const sel = document.getElementById('mEstado');
-  sel.value = [...sel.options].some(o => o.value === estado) ? estado : 'EN RUTA';
-  document.getElementById('mHCond').value = hCond || 0;
-  document.getElementById('mHEsp').value = hEsp || 0;
-  document.getElementById('mHDesc').value = hDesc || 0;
+  const validos = ['EN RUTA','RETORNO','CARGA','LIBRE','Permiso','Licencia Médica','Vacaciones','Taller','Otro'];
+  const estInit = validos.includes(estado) ? estado : 'EN RUTA';
+  setModalEstado(estInit);
+  if (hCond > 0) document.getElementById('mHCond').value = hCond;
+  if (hEsp > 0) document.getElementById('mHEsp').value = hEsp;
+  if (hDesc > 0) document.getElementById('mHDesc').value = hDesc;
   document.getElementById('mOt').value = ot || '';
   document.getElementById('mDestino').value = destino || '';
   document.getElementById('modalTurno').classList.remove('hidden');
@@ -2111,7 +2210,7 @@ function copiarWhatsapp() {
   const txt = `*REPORTE FLOTA CMPC — ${DATA.fecha_foco_cl}*\n` +
     `• En Ruta Hoy: ${k.en_ruta_hoy} | Libres: ${k.libres_hoy} | Ausentes: ${k.ausentes_hoy}\n` +
     `• Viajaron Sábado (${DATA.fecha_sabado_cl}): ${k.viajaron_sabado}\n` +
-    `• Despachos Mes: ${k.despachos_mes} | Cumplen Art. 25 bis: ${k.cumplen_art25}/${k.total_activos}\n` +
+    `• Despachos Mes: ${k.despachos_mes} | Cumplimiento Jornada: ${k.cumplen_art25}/${k.total_activos}\n` +
     `• Bono Feriados ($40k/d): $${k.total_bono_feriados.toLocaleString('es-CL')}`;
   navigator.clipboard.writeText(txt);
   alert('Reporte copiado al portapapeles.');
