@@ -116,7 +116,23 @@ def normalizar_rut(val: str) -> str:
     return limpio
 
 
-def parsear_fecha_iso(val):
+MESES_ES = {
+    "ENE": 1, "ENERO": 1,
+    "FEB": 2, "FEBRERO": 2,
+    "MAR": 3, "MARZO": 3,
+    "ABR": 4, "ABRIL": 4,
+    "MAY": 5, "MAYO": 5,
+    "JUN": 6, "JUNIO": 6,
+    "JUL": 7, "JULIO": 7,
+    "AGO": 8, "AGOSTO": 8,
+    "SEP": 9, "SEPT": 9, "SEPTIEMBRE": 9, "SETIEMBRE": 9,
+    "OCT": 10, "OCTUBRE": 10,
+    "NOV": 11, "NOVIEMBRE": 11,
+    "DIC": 12, "DICIEMBRE": 12,
+}
+
+
+def parsear_fecha_iso(val, default_year: int = 2026):
     if isinstance(val, datetime):
         return val.date().isoformat()
     if isinstance(val, date):
@@ -127,13 +143,74 @@ def parsear_fecha_iso(val):
     m = re.search(r"(\d{4})-(\d{2})-(\d{2})", txt)
     if m:
         return f"{m.group(1)}-{m.group(2)}-{m.group(3)}"
-    m = re.search(r"(\d{1,2})/(\d{1,2})/(\d{2,4})", txt)
+    m = re.search(r"\b(\d{1,2})/(\d{1,2})/(\d{2,4})\b", txt)
     if m:
         d, mo, y = int(m.group(1)), int(m.group(2)), int(m.group(3))
         if y < 100:
             y += 2000
         return f"{y:04d}-{mo:02d}-{d:02d}"
+    # Detectar fechas tipo 'LUNES 13 JULIO', '13-07', '01 DIC', 'DICIEMBRE 2026' o '2026-12'
+    txt_norm = normalizar_texto(txt)
+    m_mes_dia = re.search(r"\b(\d{1,2})\s+(?:DE\s+)?([A-Z]{3,10})(?:\s+(\d{4}))?\b", txt_norm)
+    if m_mes_dia:
+        d = int(m_mes_dia.group(1))
+        mes_str = m_mes_dia.group(2)
+        y = int(m_mes_dia.group(3)) if m_mes_dia.group(3) else default_year
+        if mes_str in MESES_ES and 1 <= d <= 31:
+            return f"{y:04d}-{MESES_ES[mes_str]:02d}-{d:02d}"
+    m_dia_mes = re.search(r"\b([A-Z]{3,10})\s+(\d{1,2})(?:\s+(\d{4}))?\b", txt_norm)
+    if m_dia_mes:
+        mes_str = m_dia_mes.group(1)
+        d = int(m_dia_mes.group(2))
+        y = int(m_dia_mes.group(3)) if m_dia_mes.group(3) else default_year
+        if mes_str in MESES_ES and 1 <= d <= 31:
+            return f"{y:04d}-{MESES_ES[mes_str]:02d}-{d:02d}"
     return ""
+
+
+def extraer_fecha_hoja(titulo_hoja: str, year: int, month: int):
+    """
+    Extrae una fecha YYYY-MM-DD desde el nombre de la hoja si contiene día/mes o mes/año.
+    """
+    if not titulo_hoja:
+        return ""
+    f_directa = parsear_fecha_iso(titulo_hoja, default_year=year)
+    if f_directa:
+        return f_directa
+    t_norm = normalizar_texto(titulo_hoja)
+    m_ym = re.search(r"\b(20\d{2})[-_/](\d{1,2})\b", t_norm)
+    if m_ym:
+        y, mo = int(m_ym.group(1)), int(m_ym.group(2))
+        if 1 <= mo <= 12:
+            return f"{y:04d}-{mo:02d}-01"
+    for nom_mes, num_mes in MESES_ES.items():
+        if re.search(rf"\b{nom_mes}\b", t_norm):
+            m_d = re.search(r"\b(\d{1,2})\b", t_norm)
+            dia = int(m_d.group(1)) if m_d and 1 <= int(m_d.group(1)) <= 31 else 1
+            return f"{year:04d}-{num_mes:02d}-{dia:02d}"
+    return ""
+
+
+def limpiar_ot(val) -> str:
+    if val is None:
+        return ""
+    s = str(val).strip()
+    if not s or s.upper() in ("NONE", "NAN", "NULL", "-"):
+        return ""
+    if re.fullmatch(r"\d+\.0+", s):
+        s = s.split(".", 1)[0]
+    return s
+
+
+def es_codigo_zona_o_destino(patente_norm: str) -> bool:
+    """
+    Evita confundir etiquetas de ruta/bodega (ej. CMPC04, DYC05, STGO08, SAI01) con patentes reales.
+    """
+    if not patente_norm:
+        return True
+    if re.fullmatch(r"(?:CMPC|CMCP|DYC|STGO|VALPO|SAI|MAULE|CORONEL|LOTA|VI|RUTA|RET)\d{1,3}", patente_norm):
+        return True
+    return False
 
 
 def _buscar_archivo_drive(service, nombre_archivo: str, file_id_env: str = ""):
@@ -171,7 +248,8 @@ def _descargar_xlsx_bytes(service, file_meta: dict) -> bytes:
 
 def parsear_coordinacion_cmcp(xlsx_bytes: bytes, year: int, month: int):
     """
-    Lee COORDINACION_CMCP.xlsx en modo streaming (read_only=True) para evitar OOM/SIGKILL.
+    Lee COORDINACION_CMCP.xlsx en modo streaming (read_only=True), usando la fecha de la fila,
+    del bloque diario o del nombre de la hoja cuando la celda no trae fecha.
     """
     wb = openpyxl.load_workbook(io.BytesIO(xlsx_bytes), read_only=True, data_only=True)
     registros = []
@@ -179,7 +257,8 @@ def parsear_coordinacion_cmcp(xlsx_bytes: bytes, year: int, month: int):
 
     try:
         for ws in wb.worksheets:
-            fecha_bloque = ""
+            fecha_hoja = extraer_fecha_hoja(ws.title, year, month)
+            fecha_bloque = fecha_hoja
             col_map = {}
 
             for row in ws.iter_rows(values_only=True):
@@ -187,7 +266,7 @@ def parsear_coordinacion_cmcp(xlsx_bytes: bytes, year: int, month: int):
                     continue
 
                 line_txt = " ".join(str(v) for v in row if v is not None).upper()
-                f_detectada = parsear_fecha_iso(line_txt)
+                f_detectada = parsear_fecha_iso(line_txt, default_year=year)
                 if f_detectada and ("NRO" in line_txt or "OT" in line_txt or len([x for x in row if x is not None]) <= 3):
                     fecha_bloque = f_detectada
 
@@ -225,22 +304,26 @@ def parsear_coordinacion_cmcp(xlsx_bytes: bytes, year: int, month: int):
                 dest_raw = row[col_map["destino"]] if "destino" in col_map and col_map["destino"] < len(row) else ""
                 f_celda = ""
                 if "fecha" in col_map and col_map["fecha"] < len(row):
-                    f_celda = parsear_fecha_iso(row[col_map["fecha"]])
+                    f_celda = parsear_fecha_iso(row[col_map["fecha"]], default_year=year)
 
-                fecha_iso = f_celda or fecha_bloque
+                fecha_iso = f_celda or fecha_bloque or fecha_hoja
                 if fecha_iso and not fecha_iso.startswith(prefijo):
                     continue
+
+                pat_norm = normalizar_patente(str(tracto_raw))
+                if es_codigo_zona_o_destino(pat_norm):
+                    pat_norm = ""
 
                 registros.append({
                     "fuente": "COORDINACION_CMCP",
                     "hoja": ws.title,
-                    "fecha": fecha_iso or f"{year}-{month:02d}-01",
+                    "fecha": fecha_iso or "",
                     "conductor_raw": str(cond_raw).strip(),
                     "conductor_norm": normalizar_texto(str(cond_raw)),
                     "rut_norm": normalizar_rut(str(rut_raw)),
-                    "patente": normalizar_patente(str(tracto_raw)),
+                    "patente": pat_norm,
                     "remolque": normalizar_patente(str(semi_raw)),
-                    "ot": str(ot_raw).strip() if ot_raw is not None else "",
+                    "ot": limpiar_ot(ot_raw),
                     "destino": str(dest_raw).strip() if dest_raw is not None else "",
                     "tipo_mov": "IDA_TRONCAL",
                 })
@@ -250,20 +333,10 @@ def parsear_coordinacion_cmcp(xlsx_bytes: bytes, year: int, month: int):
     return registros
 
 
-def _es_mes_objetivo_o_reciente(texto: str, year: int, month: int) -> bool:
-    if not texto:
-        return True
-    iso = parsear_fecha_iso(texto)
-    if iso:
-        return iso.startswith(f"{year}-{month:02d}-")
-    return True
-
-
 def parsear_cmpc_retornos(xlsx_bytes: bytes, year: int, month: int):
     """
-    Lee el archivo CMPC (~9.3 MB / decenas de hojas) en modo streaming seguro:
-    - Limita cantidad de filas inspeccionadas por hoja para evitar WORKER TIMEOUT en Gunicorn.
-    - Evita llamadas pesadas a normalizar_texto en celdas vacías o largas.
+    Lee el archivo CMPC en modo streaming (read_only=True), usando la fecha de filas
+    cercanas o del nombre de la hoja cuando no viene fecha explícita.
     """
     import time
     from collections import deque
@@ -283,9 +356,10 @@ def parsear_cmpc_retornos(xlsx_bytes: bytes, year: int, month: int):
             if time.monotonic() - t0 > max_segundos:
                 break
 
+            fecha_hoja = extraer_fecha_hoja(ws.title, year, month)
             ventana = deque(maxlen=6)
             filas_vistas = 0
-            fecha_hoja_o_bloque = ""
+            fecha_bloque = fecha_hoja
 
             for row in ws.iter_rows(values_only=True):
                 filas_vistas += 1
@@ -297,7 +371,6 @@ def parsear_cmpc_retornos(xlsx_bytes: bytes, year: int, month: int):
                 if not row:
                     continue
 
-                # Filtrar filas completamente vacías rápidamente
                 no_vacios = [v for v in row if v is not None and str(v).strip() != ""]
                 if not no_vacios:
                     continue
@@ -309,25 +382,27 @@ def parsear_cmpc_retornos(xlsx_bytes: bytes, year: int, month: int):
                     if len(txt) < 3 or len(txt) > 120:
                         continue
 
-                    f_celda = parsear_fecha_iso(txt)
+                    f_celda = parsear_fecha_iso(txt, default_year=year)
                     if f_celda:
-                        fecha_hoja_o_bloque = f_celda
+                        fecha_bloque = f_celda
 
                     txt_up = txt.upper()
                     es_retorno = ("RETORNO" in txt_up) or ("RET." in txt_up)
                     es_chofer_compacto = bool(chofer_re.match(txt))
 
                     if es_retorno or es_chofer_compacto:
-                        f_detectada = fecha_hoja_o_bloque
+                        f_detectada = f_celda
                         if not f_detectada:
                             for prev_vals in reversed(ventana):
                                 for c_val in prev_vals:
-                                    f_tmp = parsear_fecha_iso(c_val)
+                                    f_tmp = parsear_fecha_iso(c_val, default_year=year)
                                     if f_tmp:
                                         f_detectada = f_tmp
                                         break
                                 if f_detectada:
                                     break
+                        if not f_detectada:
+                            f_detectada = fecha_bloque or fecha_hoja
 
                         if f_detectada and not f_detectada.startswith(prefijo):
                             continue
@@ -336,13 +411,15 @@ def parsear_cmpc_retornos(xlsx_bytes: bytes, year: int, month: int):
                         for c_val in no_vacios[:12]:
                             m_pat = patente_re.search(str(c_val).upper())
                             if m_pat:
-                                patente_cercana = normalizar_patente(m_pat.group(1))
-                                break
+                                cand_pat = normalizar_patente(m_pat.group(1))
+                                if not es_codigo_zona_o_destino(cand_pat):
+                                    patente_cercana = cand_pat
+                                    break
 
                         registros.append({
                             "fuente": "CMPC",
                             "hoja": ws.title,
-                            "fecha": f_detectada or f"{year}-{month:02d}-01",
+                            "fecha": f_detectada or "",
                             "conductor_raw": txt,
                             "conductor_norm": normalizar_texto(txt),
                             "rut_norm": "",
@@ -362,10 +439,66 @@ def parsear_cmpc_retornos(xlsx_bytes: bytes, year: int, month: int):
     return registros
 
 
+def _resolver_chofer_exacto(c_norm: str, choferes_db):
+    """
+    Busca coincidencia de chofer por nombre normalizado completo o inicial+apellido exacto
+    (evita que 'GONZALEZ' coincida con múltiples González distintos).
+    """
+    if not c_norm:
+        return None
+    tokens_busqueda = [t for t in re.split(r"[\s.]+", c_norm) if len(t) > 1]
+    if not tokens_busqueda:
+        return None
+
+    mejor = None
+    mejor_score = 0
+
+    for ch in choferes_db:
+        n_db = normalizar_texto(ch.nombre_corto)
+        nc_db = normalizar_texto(ch.nombre_completo)
+        if not n_db and not nc_db:
+            continue
+
+        if c_norm == n_db or (nc_db and c_norm == nc_db):
+            return ch
+
+        toks_db = [t for t in re.split(r"[\s.]+", n_db) if len(t) > 1]
+        if not toks_db:
+            continue
+
+        # Apellido principal suele ser el último token en nombre_corto (ej. 'J. ZAPATA' -> 'ZAPATA')
+        apellido_db = toks_db[-1]
+        inicial_db = toks_db[0][0] if toks_db[0] else ""
+
+        # Nombre en planilla puede venir como 'JOSE IGNACIO GONZALEZ ZAPATA' o 'J. ZAPATA'
+        tiene_apellido = apellido_db in tokens_busqueda
+        if not tiene_apellido:
+            continue
+
+        # Verificar si inicial o nombre coincide para evitar colisión entre homónimos de apellido
+        inicial_planilla = tokens_busqueda[0][0] if tokens_busqueda[0] else ""
+        coincide_nombre = (
+            (inicial_db and inicial_planilla and inicial_db == inicial_planilla)
+            or any(t.startswith(inicial_db) and len(t) > 2 for t in tokens_busqueda if inicial_db)
+            or any(len(t) > 2 and t in c_norm for t in toks_db[:-1])
+        )
+
+        # Si el planillero puso solo apellido o nombre distinto, no forzar match ambiguo
+        if len(toks_db) >= 2 and not coincide_nombre:
+            continue
+
+        score = 2 + (1 if coincide_nombre else 0)
+        if score > mejor_score:
+            mejor_score = score
+            mejor = ch
+
+    return mejor
+
+
 def auditar_y_cruzar_drive(choferes_db, progs_db, year: int, month: int):
     """
     Sincroniza COORDINACION_CMCP.xlsx y CMPC desde Google Drive vía Cuenta de Servicio JSON,
-    cruza por Chofer normalizado + Patente + Fecha y genera alertas de auditoría.
+    deduplica registros, resuelve fechas desde fila/bloque/hoja y genera alertas limpias.
     """
     service = construir_servicio_drive_readonly()
     meta_coord = _buscar_archivo_drive(service, "COORDINACION_CMCP.xlsx", "DRIVE_FILE_ID_COORDINACION")
@@ -378,124 +511,136 @@ def auditar_y_cruzar_drive(choferes_db, progs_db, year: int, month: int):
     recs_cmpc = parsear_cmpc_retornos(bytes_cmpc, year, month)
     todos_recs = recs_coord + recs_cmpc
 
-    # Índice de choferes en PostgreSQL
-    por_nombre = {}
+    # Deduplicar registros idénticos de planilla
+    recs_unicos = []
+    vistos_reg = set()
+    for r in todos_recs:
+        clave_r = (
+            r["fuente"],
+            r["fecha"],
+            r["conductor_norm"],
+            r["patente"],
+            r["ot"],
+            r["tipo_mov"],
+        )
+        if clave_r in vistos_reg:
+            continue
+        vistos_reg.add(clave_r)
+        recs_unicos.append(r)
+
     por_patente = {}
     for ch in choferes_db:
-        n_norm = normalizar_texto(ch.nombre_corto)
-        if n_norm:
-            por_nombre[n_norm] = ch
-            # También indexar apellido principal
-            partes = n_norm.replace(".", " ").split()
-            if len(partes) >= 2:
-                por_nombre.setdefault(partes[-1], ch)
         p_tr = normalizar_patente(ch.tracto)
-        if p_tr and p_tr != "PENDIENTE":
+        if p_tr and not es_codigo_zona_o_destino(p_tr) and p_tr != "PENDIENTE":
             por_patente[p_tr] = ch
 
-    # Índice de programación en PostgreSQL por (chofer_id, fecha_iso)
     prog_index = {}
     for p in progs_db:
         prog_index[(p.chofer_id, p.fecha.isoformat())] = p
 
     alertas_auditoria = []
-    ots_vistas = {}
+    alertas_vistas = set()
+    ots_por_fecha = {}
     cruces_validados = []
 
-    for rec in todos_recs:
+    def add_alerta(alerta_obj):
+        sig = (alerta_obj["tipo"], alerta_obj["detalle"])
+        if sig not in alertas_vistas:
+            alertas_vistas.add(sig)
+            alertas_auditoria.append(alerta_obj)
+
+    for rec in recs_unicos:
         fecha_iso = rec["fecha"]
         pat = rec["patente"]
         c_norm = rec["conductor_norm"]
 
-        ch_by_name = por_nombre.get(c_norm)
-        if not ch_by_name:
-            for k, ch_obj in por_nombre.items():
-                if len(k) > 3 and (k in c_norm or c_norm in k):
-                    ch_by_name = ch_obj
-                    break
-
+        ch_by_name = _resolver_chofer_exacto(c_norm, choferes_db)
         ch_by_pat = por_patente.get(pat) if pat else None
 
-        # 1) Detectar cruce inconsistente de Chofer vs Patente / RUT
+        # 1) Detectar cruce inconsistente de Chofer vs Patente (solo cuando ambos se identifican con certeza)
         if ch_by_name and ch_by_pat and ch_by_name.id != ch_by_pat.id:
-            alertas_auditoria.append({
-                "nivel": "CRITICA",
-                "tipo": "CRUCE_CHOFER_PATENTE",
-                "fecha": fecha_iso,
-                "fuente": rec["fuente"],
-                "ot": rec["ot"],
-                "detalle": (
-                    f"[{rec['fuente']} - {fecha_iso}] Chofer '{rec['conductor_raw']}' corresponde a unidad "
-                    f"{ch_by_name.tracto}, pero figura con patente {pat} asignada a {ch_by_pat.nombre_corto}."
-                )
-            })
+            pat_chofer_db = normalizar_patente(ch_by_name.tracto)
+            if pat_chofer_db and pat_chofer_db != pat:
+                add_alerta({
+                    "nivel": "CRITICA",
+                    "tipo": "CRUCE_CHOFER_PATENTE",
+                    "fecha": fecha_iso or "SIN_FECHA",
+                    "fuente": rec["fuente"],
+                    "ot": rec["ot"],
+                    "detalle": (
+                        f"[{rec['fuente']} - {fecha_iso or rec['hoja']}] Chofer '{rec['conductor_raw']}' "
+                        f"tiene asignado {ch_by_name.tracto} en TMS, pero figura con patente {pat} ({ch_by_pat.nombre_corto})."
+                    )
+                })
         elif pat and not ch_by_pat and not ch_by_name:
-            alertas_auditoria.append({
+            add_alerta({
                 "nivel": "ALTA",
                 "tipo": "PATENTE_NO_ENCONTRADA",
-                "fecha": fecha_iso,
+                "fecha": fecha_iso or "SIN_FECHA",
                 "fuente": rec["fuente"],
                 "ot": rec["ot"],
-                "detalle": f"[{rec['fuente']} - {fecha_iso}] Patente '{pat}' no registrada en maestra de choferes ({rec['conductor_raw']})."
+                "detalle": f"[{rec['fuente']} - {fecha_iso or rec['hoja']}] Patente '{pat}' no registrada en maestra de choferes ({rec['conductor_raw']})."
             })
 
         # 2) Detectar OT duplicada o cancelada
-        ot_val = (rec.get("ot") or "").strip().upper()
+        ot_val = limpiar_ot(rec.get("ot"))
         if ot_val:
-            if "CANCEL" in ot_val or "ANUL" in ot_val:
-                alertas_auditoria.append({
+            ot_up = ot_val.upper()
+            if "CANCEL" in ot_up or "ANUL" in ot_up:
+                add_alerta({
                     "nivel": "ALTA",
                     "tipo": "OT_CANCELADA",
-                    "fecha": fecha_iso,
+                    "fecha": fecha_iso or "SIN_FECHA",
                     "fuente": rec["fuente"],
                     "ot": ot_val,
-                    "detalle": f"[{rec['fuente']} - {fecha_iso}] OT marcada como cancelada/anulada: {ot_val} ({rec['conductor_raw']})."
+                    "detalle": f"[{rec['fuente']} - {fecha_iso or rec['hoja']}] OT marcada como cancelada/anulada: {ot_val} ({rec['conductor_raw']})."
                 })
             clave_ot = (ot_val, fecha_iso)
-            if clave_ot in ots_vistas and ots_vistas[clave_ot] != (c_norm, pat):
-                alertas_auditoria.append({
+            firma_actual = (c_norm, pat)
+            if clave_ot in ots_por_fecha and ots_por_fecha[clave_ot] != firma_actual:
+                add_alerta({
                     "nivel": "CRITICA",
                     "tipo": "OT_DUPLICADA",
-                    "fecha": fecha_iso,
+                    "fecha": fecha_iso or "SIN_FECHA",
                     "fuente": rec["fuente"],
                     "ot": ot_val,
-                    "detalle": f"[{rec['fuente']} - {fecha_iso}] OT {ot_val} duplicada con distintos datos ({rec['conductor_raw']} / {pat})."
+                    "detalle": f"[{rec['fuente']} - {fecha_iso or rec['hoja']}] OT {ot_val} asignada a distintos datos ({rec['conductor_raw']} / {pat})."
                 })
             else:
-                ots_vistas[clave_ot] = (c_norm, pat)
+                ots_por_fecha[clave_ot] = firma_actual
 
         # 3) Cruzar contra programación diaria del TMS y detectar horas/estados inconsistentes
         ch_resuelto = ch_by_name or ch_by_pat
         if ch_resuelto:
-            prog_db = prog_index.get((ch_resuelto.id, fecha_iso))
+            prog_db = prog_index.get((ch_resuelto.id, fecha_iso)) if fecha_iso else None
             est_db = (prog_db.estado_turno or "LIBRE").strip().upper() if prog_db else "SIN_REGISTRO"
             hc_db = float(prog_db.horas_conduccion or 0.0) if prog_db else 0.0
 
             if est_db in ("PERMISO", "LICENCIA MEDICA", "LICENCIA MÉDICA", "VACACIONES", "TALLER"):
-                alertas_auditoria.append({
+                add_alerta({
                     "nivel": "CRITICA",
                     "tipo": "TRABAJO_EN_AUSENCIA",
-                    "fecha": fecha_iso,
+                    "fecha": fecha_iso or "SIN_FECHA",
                     "fuente": rec["fuente"],
                     "ot": ot_val,
                     "detalle": (
-                        f"[{rec['fuente']} - {fecha_iso}] {ch_resuelto.nombre_corto} figura en '{prog_db.estado_turno}' "
+                        f"[{rec['fuente']} - {fecha_iso or rec['hoja']}] {ch_resuelto.nombre_corto} figura en '{prog_db.estado_turno}' "
                         f"en el TMS pero registra movimiento ({rec['tipo_mov']}) con patente {pat or ch_resuelto.tracto}."
                     )
                 })
 
             if hc_db > 10.0:
-                alertas_auditoria.append({
+                add_alerta({
                     "nivel": "CRITICA",
                     "tipo": "HORAS_INCONSISTENTES_10H",
-                    "fecha": fecha_iso,
+                    "fecha": fecha_iso or "SIN_FECHA",
                     "fuente": rec["fuente"],
                     "ot": ot_val,
-                    "detalle": f"[{rec['fuente']} - {fecha_iso}] {ch_resuelto.nombre_corto} registra {hc_db:.1f} h en TMS (excede tope diario 10,0 h)."
+                    "detalle": f"[{rec['fuente']} - {fecha_iso or rec['hoja']}] {ch_resuelto.nombre_corto} registra {hc_db:.1f} h en TMS (excede tope diario 10,0 h)."
                 })
 
             cruces_validados.append({
-                "fecha": fecha_iso,
+                "fecha": fecha_iso or rec["hoja"],
                 "fuente": rec["fuente"],
                 "chofer_tms": ch_resuelto.nombre_corto,
                 "trio": ch_resuelto.trio,
@@ -512,7 +657,7 @@ def auditar_y_cruzar_drive(choferes_db, progs_db, year: int, month: int):
             "coordinacion_cmcp": {"name": meta_coord.get("name"), "modifiedTime": meta_coord.get("modifiedTime"), "registros": len(recs_coord)},
             "cmpc": {"name": meta_cmpc.get("name"), "modifiedTime": meta_cmpc.get("modifiedTime"), "registros": len(recs_cmpc)},
         },
-        "total_registros_leidos": len(todos_recs),
+        "total_registros_leidos": len(recs_unicos),
         "cruces_count": len(cruces_validados),
         "alertas_count": len(alertas_auditoria),
         "alertas": alertas_auditoria,
