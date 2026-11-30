@@ -103,6 +103,46 @@ MESES_ES = {
     "DIC": 12, "DICIEMBRE": 12,
 }
 
+# Catálogo de nombres completos conocidos para enriquecer registros abreviados (ej. L. VERGARA -> Leonardo Vergara)
+NOMBRES_COMPLETOS_SEED = {
+    "L. VERGARA": "Leonardo Vergara",
+    "V. ORELLANA": "Víctor Miguel Orellana Rosales",
+    "J. BENAVIDES": "José Benavides",
+    "C. GONZALES": "Christian Alex González Yáñez",
+    "C. GONZALEZ": "Christian Alex González Yáñez",
+    "R. LUNA": "Rodrigo Luna",
+    "D. ROMERO": "Daniel Romero",
+    "C. BRAVO": "Carlos Bravo",
+    "R. FAUNDEZ": "Raúl Hernán Faúndez Benavides",
+    "M. RETAMAL": "Marcelo Retamal",
+    "V. BAHAMONDES": "Víctor Bahamondes",
+    "M. RODRIGUEZ": "Mario Andrés Rodríguez",
+    "M. ARAVENA": "Mario Enrique Aravena López",
+    "A. JAQUE": "Alejandro Jaque",
+    "P. GAJARDO": "Patricio Gajardo",
+    "C. QUIROZ": "Cristian Quiroz",
+    "C. ROTTIER": "Carlos Rottier",
+    "M. GONZALEZ": "Héctor Mauricio González Burgos",
+    "J. ZAPATA": "José Ignacio González Zapata",
+    "R. GONZALEZ": "Ramón González López",
+    "L. SAEZ": "Luis Sáez",
+    "R. RECABAL": "Roberto Recabal",
+    "M. CACERES": "Marcelo Cáceres",
+    "N. LARA": "Nicolás Lara",
+    "G. NORAMBUENA": "Gonzalo Norambuena",
+    "A. SALAZAR": "Andrés Salazar",
+    "J. CARDENAS": "Juan Cárdenas",
+    "M. PAZ": "Marcelo Paz",
+    "J. LAGOS": "Jorge Lagos",
+    "D. JELVEZ": "Daniel Jélvez",
+    "A. VALDES": "Alejandro Valdés",
+    "E. MORALES": "Eduardo Morales",
+    "L. BECERRA": "Luis Becerra",
+    "V. CID": "Víctor Cid",
+}
+
+LAST_SYNC_INFO = {"timestamp": None, "resumen": "Sin sincronización automática aún"}
+
 # ==============================================================================
 # MODELOS POSTGRESQL
 # ==============================================================================
@@ -124,6 +164,10 @@ class Chofer(db.Model):
     @property
     def es_activo(self):
         return (self.estado or "").strip().lower() == "activo"
+
+    @property
+    def nombre_display(self):
+        return formatear_nombre_completo(self.nombre_completo, self.nombre_corto)
 
 
 class ProgramacionDiaria(db.Model):
@@ -178,6 +222,47 @@ class FeriadoManual(db.Model):
     activo = db.Column(db.Boolean, default=True)
 
 
+def normalizar_texto(val: str) -> str:
+    if not val:
+        return ""
+    s = str(val).upper().strip()
+    s = (
+        s.replace("Á", "A").replace("É", "E").replace("Í", "I")
+         .replace("Ó", "O").replace("Ú", "U").replace("Ñ", "N")
+    )
+    return re.sub(r"\s+", " ", s)
+
+
+def _title_case_es(texto: str) -> str:
+    if not texto:
+        return ""
+    partes = re.split(r"(\s+)", texto.strip())
+    res = []
+    for p in partes:
+        if not p.strip():
+            res.append(p)
+        elif p.upper() in ("DE", "DEL", "LA", "LAS", "LOS", "Y", "EX"):
+            res.append(p.lower())
+        else:
+            res.append(p[0].upper() + p[1:].lower())
+    out = "".join(res)
+    return out[0].upper() + out[1:] if out else ""
+
+
+def formatear_nombre_completo(nombre_completo: str, nombre_corto: str) -> str:
+    nc = (nombre_completo or "").strip()
+    ns = (nombre_corto or "").strip()
+    # Si nombre_completo existe y no es solo una inicial abreviada tipo "L. VERGARA"
+    if nc and not re.match(r"^[A-ZÁÉÍÓÚÑ]\.\s*", nc.upper()):
+        return _title_case_es(nc)
+    clave_seed = normalizar_texto(ns)
+    if clave_seed in NOMBRES_COMPLETOS_SEED:
+        return NOMBRES_COMPLETOS_SEED[clave_seed]
+    if ns and not re.match(r"^[A-ZÁÉÍÓÚÑ]\.\s*", ns.upper()):
+        return _title_case_es(ns)
+    return _title_case_es(nc or ns)
+
+
 def init_db():
     try:
         db.create_all()
@@ -199,6 +284,21 @@ def init_db():
             except Exception:
                 db.session.rollback()
 
+    # Enriquecer nombre_completo en PostgreSQL para cualquier chofer que aún tenga nombre abreviado
+    try:
+        actualizados_nombres = 0
+        for ch in Chofer.query.all():
+            nc_act = (ch.nombre_completo or "").strip()
+            if not nc_act or re.match(r"^[A-ZÁÉÍÓÚÑ]\.\s*", nc_act.upper()):
+                clave = normalizar_texto(ch.nombre_corto)
+                if clave in NOMBRES_COMPLETOS_SEED:
+                    ch.nombre_completo = NOMBRES_COMPLETOS_SEED[clave]
+                    actualizados_nombres += 1
+        if actualizados_nombres:
+            db.session.commit()
+    except Exception:
+        db.session.rollback()
+
     param = ParametrosLegales.query.first()
     if not param:
         param = ParametrosLegales(
@@ -217,7 +317,7 @@ def init_db():
 
 
 # ==============================================================================
-# HELPERS DE NORMALIZACIÓN, FECHAS DD-MM-YYYY Y GOOGLE DRIVE JSON
+# HELPERS DE FECHAS DD-MM-YYYY Y GOOGLE DRIVE JSON
 # ==============================================================================
 def cargar_credenciales_json():
     raw_json = os.environ.get("GOOGLE_SERVICE_ACCOUNT_JSON", "").strip()
@@ -244,17 +344,6 @@ def construir_servicio_drive_readonly():
         info, scopes=["https://www.googleapis.com/auth/drive.readonly"]
     )
     return build("drive", "v3", credentials=creds, cache_discovery=False)
-
-
-def normalizar_texto(val: str) -> str:
-    if not val:
-        return ""
-    s = str(val).upper().strip()
-    s = (
-        s.replace("Á", "A").replace("É", "E").replace("Í", "I")
-         .replace("Ó", "O").replace("Ú", "U").replace("Ñ", "N")
-    )
-    return re.sub(r"\s+", " ", s)
 
 
 def normalizar_patente(val: str) -> str:
@@ -297,7 +386,6 @@ def parsear_fecha_iso(val, default_year: int = 2026):
     if not val:
         return ""
     txt = str(val).strip()
-    # 1) DD-MM-YYYY o DD/MM/YYYY
     m = re.search(r"\b(\d{1,2})[-/](\d{1,2})[-/](\d{2,4})\b", txt)
     if m:
         d, mo, y = int(m.group(1)), int(m.group(2)), int(m.group(3))
@@ -305,11 +393,9 @@ def parsear_fecha_iso(val, default_year: int = 2026):
             y += 2000
         if 1 <= mo <= 12 and 1 <= d <= 31:
             return f"{y:04d}-{mo:02d}-{d:02d}"
-    # 2) YYYY-MM-DD
     m = re.search(r"\b(\d{4})-(\d{2})-(\d{2})\b", txt)
     if m:
         return f"{m.group(1)}-{m.group(2)}-{m.group(3)}"
-    # 3) Texto español: 'SABADO 28 NOVIEMBRE', 'LUNES 30 NOV', '18 NOVIEBRE'
     txt_norm = normalizar_texto(txt)
     m_mes_dia = re.search(r"\b(\d{1,2})\s+(?:DE\s+)?([A-Z]{3,11})(?:\s+(\d{4}))?\b", txt_norm)
     if m_mes_dia:
@@ -335,19 +421,16 @@ def extraer_fecha_hoja(titulo_hoja: str, year: int, month: int):
     if f_directa:
         return f_directa
     t_norm = normalizar_texto(titulo_hoja)
-    # DD-MM o DD/MM
     m_dm = re.search(r"\b(\d{1,2})[-/](\d{1,2})\b", t_norm)
     if m_dm:
         d, mo = int(m_dm.group(1)), int(m_dm.group(2))
         if 1 <= mo <= 12 and 1 <= d <= 31:
             return f"{year:04d}-{mo:02d}-{d:02d}"
-    # Mes en español + día opcional
     for nom_mes, num_mes in MESES_ES.items():
         if re.search(rf"\b{nom_mes}\b", t_norm):
             m_d = re.search(r"\b(\d{1,2})\b", t_norm)
             dia = int(m_d.group(1)) if m_d and 1 <= int(m_d.group(1)) <= 31 else 1
             return f"{year:04d}-{num_mes:02d}-{dia:02d}"
-    # Solo día de semana + número (ej. "LUNES 30", "SABADO 28") -> asume mes seleccionado
     m_solo_dia = re.search(r"\b(?:LUNES|MARTES|MIERCOLES|JUEVES|VIERNES|SABADO|DOMINGO)\s+(\d{1,2})\b", t_norm)
     if m_solo_dia:
         d_num = int(m_solo_dia.group(1))
@@ -601,11 +684,6 @@ def _resolver_chofer_exacto(c_norm: str, choferes_db):
 
 
 def auditar_y_cruzar_drive(choferes_db, progs_db, year: int, month: int, persistir: bool = True):
-    """
-    Sincroniza COORDINACION_CMCP.xlsx y CMPC desde Drive para el mes (year, month),
-    actualiza los turnos detectados en PostgreSQL (sin sobrescribir ausencias manuales)
-    y retorna el cruce limpio + alertas orgánicas.
-    """
     service = construir_servicio_drive_readonly()
     meta_coord = _buscar_archivo_drive(service, "COORDINACION_CMCP.xlsx", "DRIVE_FILE_ID_COORDINACION")
     meta_cmpc = _buscar_archivo_drive(service, "CMPC", "DRIVE_FILE_ID_CMPC")
@@ -655,6 +733,12 @@ def auditar_y_cruzar_drive(choferes_db, progs_db, year: int, month: int, persist
         ch_by_name = _resolver_chofer_exacto(c_norm, choferes_db)
         ch_by_pat = por_patente.get(pat) if pat else None
 
+        # Enriquecer nombre_completo desde COORDINACION_CMCP si viene el nombre completo en Excel
+        if persistir and ch_by_name and len(rec["conductor_raw"].split()) >= 2 and not re.match(r"^[A-Z]\.", rec["conductor_raw"].upper()):
+            nc_actual = (ch_by_name.nombre_completo or "").strip()
+            if not nc_actual or re.match(r"^[A-Z]\.", nc_actual.upper()):
+                ch_by_name.nombre_completo = _title_case_es(rec["conductor_raw"])
+
         if ch_by_name and ch_by_pat and ch_by_name.id != ch_by_pat.id:
             pat_chofer_db = normalizar_patente(ch_by_name.tracto)
             if pat_chofer_db and pat_chofer_db != pat:
@@ -666,8 +750,8 @@ def auditar_y_cruzar_drive(choferes_db, progs_db, year: int, month: int, persist
                     "fuente": rec["fuente"],
                     "ot": rec["ot"],
                     "detalle": (
-                        f"{fecha_cl} ({rec['hoja']}): '{rec['conductor_raw']}' tiene asignado {ch_by_name.tracto} en TMS, "
-                        f"pero figura con patente {pat} ({ch_by_pat.nombre_corto})."
+                        f"{fecha_cl} ({rec['hoja']}): '{_title_case_es(rec['conductor_raw'])}' tiene {ch_by_name.tracto} en TMS, "
+                        f"pero figura con patente {pat} ({ch_by_pat.nombre_display})."
                     )
                 })
         elif pat and not ch_by_pat and not ch_by_name:
@@ -678,7 +762,7 @@ def auditar_y_cruzar_drive(choferes_db, progs_db, year: int, month: int, persist
                 "fecha": fecha_cl,
                 "fuente": rec["fuente"],
                 "ot": rec["ot"],
-                "detalle": f"{fecha_cl} ({rec['hoja']}): Patente '{pat}' no registrada en maestra ({rec['conductor_raw']})."
+                "detalle": f"{fecha_cl} ({rec['hoja']}): Patente '{pat}' no registrada en maestra ({_title_case_es(rec['conductor_raw'])})."
             })
 
         ot_val = limpiar_ot(rec.get("ot"))
@@ -693,7 +777,7 @@ def auditar_y_cruzar_drive(choferes_db, progs_db, year: int, month: int, persist
                     "fecha": fecha_cl,
                     "fuente": rec["fuente"],
                     "ot": ot_val,
-                    "detalle": f"{fecha_cl} ({rec['hoja']}): OT {ot_val} duplicada con distintos datos ({rec['conductor_raw']} / {pat})."
+                    "detalle": f"{fecha_cl} ({rec['hoja']}): OT {ot_val} duplicada con distintos datos ({_title_case_es(rec['conductor_raw'])} / {pat})."
                 })
             else:
                 ots_por_fecha[clave_ot] = firma_actual
@@ -712,7 +796,7 @@ def auditar_y_cruzar_drive(choferes_db, progs_db, year: int, month: int, persist
                     "fuente": rec["fuente"],
                     "ot": ot_val,
                     "detalle": (
-                        f"{fecha_cl} ({rec['hoja']}): {ch_resuelto.nombre_corto} figura con '{prog_db.estado_turno}' "
+                        f"{fecha_cl} ({rec['hoja']}): {ch_resuelto.nombre_display} figura con '{prog_db.estado_turno}' "
                         f"en TMS pero registra {rec['tipo_mov']} ({pat or ch_resuelto.tracto})."
                     )
                 })
@@ -751,7 +835,7 @@ def auditar_y_cruzar_drive(choferes_db, progs_db, year: int, month: int, persist
                 "fecha": fecha_cl,
                 "fuente": rec["fuente"],
                 "hoja": rec["hoja"],
-                "chofer_tms": ch_resuelto.nombre_corto,
+                "chofer_tms": ch_resuelto.nombre_display,
                 "trio": ch_resuelto.trio,
                 "patente": pat or ch_resuelto.tracto,
                 "ot": ot_val,
@@ -760,12 +844,17 @@ def auditar_y_cruzar_drive(choferes_db, progs_db, year: int, month: int, persist
                 "estado_tms": prog_db.estado_turno if prog_db else est_db,
             })
 
-    if persistir and turnos_actualizados > 0:
+    if persistir:
         db.session.commit()
+
+    ahora_str = datetime.now().strftime("%d-%m-%Y %H:%M:%S")
+    LAST_SYNC_INFO["timestamp"] = ahora_str
+    LAST_SYNC_INFO["resumen"] = f"Actualizado {ahora_str} ({turnos_actualizados} turnos)"
 
     return {
         "status": "ok",
         "periodo": f"{month:02d}-{year}",
+        "ultima_actualizacion": ahora_str,
         "archivos": {
             "coordinacion_cmcp": {"name": meta_coord.get("name"), "modifiedTime": meta_coord.get("modifiedTime"), "registros": len(recs_coord)},
             "cmpc": {"name": meta_cmpc.get("name"), "modifiedTime": meta_cmpc.get("modifiedTime"), "registros": len(recs_cmpc)},
@@ -870,6 +959,7 @@ def evaluar_conductor_mes(chofer: Chofer, year: int, month: int, prog_map: dict,
     dias_feriados_trabajados = 0
     domingos_trabajados = set()
     alertas = []
+    nombre_full = chofer.nombre_display
 
     tracto_val = (chofer.tracto or "PENDIENTE").strip().upper()
     semi_val = (chofer.semirremolque or "PENDIENTE").strip().upper()
@@ -878,10 +968,10 @@ def evaluar_conductor_mes(chofer: Chofer, year: int, month: int, prog_map: dict,
             "nivel": "MEDIA",
             "categoria": "Flota y Patentes",
             "tipo": "PATENTE_PENDIENTE",
-            "conductor": chofer.nombre_corto,
+            "conductor": nombre_full,
             "trio": chofer.trio,
             "fecha": f"{month:02d}-{year}",
-            "detalle": f"{chofer.nombre_corto} ({chofer.trio}): patente tracto/semirremolque pendiente."
+            "detalle": f"{nombre_full} ({chofer.trio}): patente tracto/semirremolque pendiente."
         })
 
     for d in range(1, num_dias + 1):
@@ -901,10 +991,10 @@ def evaluar_conductor_mes(chofer: Chofer, year: int, month: int, prog_map: dict,
                     "nivel": "ALTA",
                     "categoria": "Ausencias vs Ruta",
                     "tipo": "AUSENCIA_CON_HORAS",
-                    "conductor": chofer.nombre_corto,
+                    "conductor": nombre_full,
                     "trio": chofer.trio,
                     "fecha": f_cl,
-                    "detalle": f"{chofer.nombre_corto} ({chofer.trio}) tiene '{ausencia_cat}' el {f_cl} pero registra horas en camión."
+                    "detalle": f"{nombre_full} ({chofer.trio}) tiene '{ausencia_cat}' el {f_cl} pero registra horas en camión."
                 })
             continue
 
@@ -927,10 +1017,10 @@ def evaluar_conductor_mes(chofer: Chofer, year: int, month: int, prog_map: dict,
                     "nivel": "CRITICA",
                     "categoria": "Jornada Art. 25 bis",
                     "tipo": "EXCESO_DIARIO_10H",
-                    "conductor": chofer.nombre_corto,
+                    "conductor": nombre_full,
                     "trio": chofer.trio,
                     "fecha": f_cl,
-                    "detalle": f"{chofer.nombre_corto} ({chofer.trio}) condujo {h_cond:.1f} h el {f_cl} (tope diario 10,0 h)."
+                    "detalle": f"{nombre_full} ({chofer.trio}) condujo {h_cond:.1f} h el {f_cl} (tope diario 10,0 h)."
                 })
 
             descanso_req = round(h_cond * DESCANSO_POR_HORA, 2)
@@ -939,20 +1029,20 @@ def evaluar_conductor_mes(chofer: Chofer, year: int, month: int, prog_map: dict,
                     "nivel": "ALTA",
                     "categoria": "Descansos Obligatorios",
                     "tipo": "DESCANSO_5H_INSUFICIENTE",
-                    "conductor": chofer.nombre_corto,
+                    "conductor": nombre_full,
                     "trio": chofer.trio,
                     "fecha": f_cl,
-                    "detalle": f"{chofer.nombre_corto} ({chofer.trio}): {max_cont:.1f} h continuas el {f_cl} con {h_desc:.1f} h descanso (mín. 2,0 h cada 5 h)."
+                    "detalle": f"{nombre_full} ({chofer.trio}): {max_cont:.1f} h continuas el {f_cl} con {h_desc:.1f} h descanso (mín. 2,0 h cada 5 h)."
                 })
             elif h_cond > 0 and (h_desc + 0.05) < descanso_req:
                 alertas.append({
                     "nivel": "MEDIA",
                     "categoria": "Descansos Obligatorios",
                     "tipo": "DESCANSO_24MIN_INSUFICIENTE",
-                    "conductor": chofer.nombre_corto,
+                    "conductor": nombre_full,
                     "trio": chofer.trio,
                     "fecha": f_cl,
-                    "detalle": f"{chofer.nombre_corto} ({chofer.trio}): {h_desc:.1f} h descanso el {f_cl}; requiere {descanso_req:.1f} h (24 min/h)."
+                    "detalle": f"{nombre_full} ({chofer.trio}): {h_desc:.1f} h descanso el {f_cl}; requiere {descanso_req:.1f} h (24 min/h)."
                 })
 
     domingos_libres = len(domingos_mes - domingos_trabajados)
@@ -962,10 +1052,10 @@ def evaluar_conductor_mes(chofer: Chofer, year: int, month: int, prog_map: dict,
             "nivel": "CRITICA",
             "categoria": "Jornada Art. 25 bis",
             "tipo": "EXCESO_MENSUAL_180H",
-            "conductor": chofer.nombre_corto,
+            "conductor": nombre_full,
             "trio": chofer.trio,
             "fecha": f"{month:02d}-{year}",
-            "detalle": f"{chofer.nombre_corto} ({chofer.trio}): {total_conduccion:.1f} h manejo (tope 180,0 h) | {domingos_libres} dom. libres."
+            "detalle": f"{nombre_full} ({chofer.trio}): {total_conduccion:.1f} h manejo (tope 180,0 h) | {domingos_libres} dom. libres."
         })
 
     if round(total_espera, 2) > MAX_ESPERA_MES:
@@ -973,10 +1063,10 @@ def evaluar_conductor_mes(chofer: Chofer, year: int, month: int, prog_map: dict,
             "nivel": "ALTA",
             "categoria": "Jornada Art. 25 bis",
             "tipo": "EXCESO_ESPERA_88H",
-            "conductor": chofer.nombre_corto,
+            "conductor": nombre_full,
             "trio": chofer.trio,
             "fecha": f"{month:02d}-{year}",
-            "detalle": f"{chofer.nombre_corto} ({chofer.trio}): {total_espera:.1f} h espera (tope separado 88,0 h)."
+            "detalle": f"{nombre_full} ({chofer.trio}): {total_espera:.1f} h espera (tope separado 88,0 h)."
         })
 
     if chofer.es_activo and domingos_libres < MIN_DOMINGOS_LIBRES:
@@ -984,10 +1074,10 @@ def evaluar_conductor_mes(chofer: Chofer, year: int, month: int, prog_map: dict,
             "nivel": "CRITICA",
             "categoria": "Descansos Obligatorios",
             "tipo": "DOMINGOS_INSUFICIENTES",
-            "conductor": chofer.nombre_corto,
+            "conductor": nombre_full,
             "trio": chofer.trio,
             "fecha": f"{month:02d}-{year}",
-            "detalle": f"{chofer.nombre_corto} ({chofer.trio}): solo {domingos_libres} domingo(s) libre(s) en el mes (mínimo 2)."
+            "detalle": f"{nombre_full} ({chofer.trio}): solo {domingos_libres} domingo(s) libre(s) en el mes (mínimo 2)."
         })
 
     viatico_pagar = dias_trabajados * VALOR_VIATICO_DIA
@@ -999,8 +1089,8 @@ def evaluar_conductor_mes(chofer: Chofer, year: int, month: int, prog_map: dict,
         "id": chofer.id,
         "codigo": chofer.codigo,
         "trio": chofer.trio,
-        "nombre": chofer.nombre_corto,
-        "nombre_completo": chofer.nombre_completo,
+        "nombre": nombre_full,
+        "nombre_corto": chofer.nombre_corto,
         "tracto": tracto_val or "PENDIENTE",
         "remolque": semi_val or "PENDIENTE",
         "tipo_equipo": chofer.equipo or "CORTINA",
@@ -1009,8 +1099,10 @@ def evaluar_conductor_mes(chofer: Chofer, year: int, month: int, prog_map: dict,
         "activo": chofer.es_activo,
         "vueltas": vueltas,
         "horas_conduccion": round(total_conduccion, 1),
+        "pct_conduccion": min(100, round((total_conduccion / MAX_CONDUCCION_MES) * 100)),
         "saldo_conduccion": round(MAX_CONDUCCION_MES - total_conduccion, 1),
         "horas_espera": round(total_espera, 1),
+        "pct_espera": min(100, round((total_espera / MAX_ESPERA_MES) * 100)),
         "saldo_espera": round(MAX_ESPERA_MES - total_espera, 1),
         "horas_descanso": round(total_descanso, 1),
         "domingos_libres": domingos_libres,
@@ -1037,6 +1129,7 @@ def health():
         "database": "postgresql" if "postgresql" in app.config["SQLALCHEMY_DATABASE_URI"] else "sqlite",
         "choferes_registrados": Chofer.query.count(),
         "turnos_programados": ProgramacionDiaria.query.count(),
+        "ultima_sync": LAST_SYNC_INFO,
     })
 
 
@@ -1058,7 +1151,6 @@ def api_dashboard():
     else:
         foco_dt = hoy_dt if (hoy_dt.year == year and hoy_dt.month == month) else f_fin
 
-    # Sábado inmediatamente anterior (o día laboral previo) para responder "quiénes viajaron el sábado"
     offset_sab = (foco_dt.weekday() - 5) % 7
     if offset_sab == 0:
         offset_sab = 7
@@ -1068,7 +1160,6 @@ def api_dashboard():
     choferes = Chofer.query.order_by(Chofer.trio, Chofer.id).all()
     choferes.sort(key=lambda c: (not c.es_activo, c.trio or "ZZZ", c.id))
 
-    # Traer programación del mes + el sábado previo por si cruza de mes
     rango_ini = min(f_ini, sabado_dt)
     rango_fin = max(f_fin, foco_dt)
     progs = ProgramacionDiaria.query.filter(
@@ -1096,13 +1187,13 @@ def api_dashboard():
         resultados.append(ev)
         todas_alertas.extend(ev["alertas"])
 
-    # Vista operativa del día foco (Hoy) y del Sábado anterior
     foco_iso = foco_dt.isoformat()
     sab_iso = sabado_dt.isoformat()
     operacion_hoy = []
     viajaron_sabado = []
 
     for ch in choferes:
+        nombre_full = ch.nombre_display
         pmap = prog_por_chofer.get(ch.id, {})
         p_hoy = pmap.get(foco_iso)
         if p_hoy:
@@ -1127,7 +1218,7 @@ def api_dashboard():
             viajaron_sabado.append({
                 "chofer_id": ch.id,
                 "trio": ch.trio,
-                "nombre": ch.nombre_corto,
+                "nombre": nombre_full,
                 "tracto": ch.tracto or "PENDIENTE",
                 "remolque": ch.semirremolque or "PENDIENTE",
                 "estado": sab_est,
@@ -1138,7 +1229,7 @@ def api_dashboard():
         operacion_hoy.append({
             "chofer_id": ch.id,
             "trio": ch.trio,
-            "nombre": ch.nombre_corto,
+            "nombre": nombre_full,
             "activo": ch.es_activo,
             "tracto": ch.tracto or "PENDIENTE",
             "remolque": ch.semirremolque or "PENDIENTE",
@@ -1157,6 +1248,7 @@ def api_dashboard():
     cumplen = sum(1 for r in activos if r["cumple"])
     en_ruta_hoy_cnt = sum(1 for o in operacion_hoy if o["en_ruta"])
     ausentes_hoy_cnt = sum(1 for o in operacion_hoy if o["es_ausencia"])
+    libres_hoy_cnt = sum(1 for o in operacion_hoy if not o["en_ruta"] and not o["es_ausencia"] and o["activo"])
     max_cond = max((r["horas_conduccion"] for r in activos), default=0.0)
     max_esp = max((r["horas_espera"] for r in activos), default=0.0)
     min_dom = min((r["domingos_libres"] for r in activos), default=0)
@@ -1203,7 +1295,7 @@ def api_dashboard():
         matriz.append({
             "chofer_id": ch.id,
             "trio": ch.trio,
-            "nombre": ch.nombre_corto,
+            "nombre": ch.nombre_display,
             "tracto": ch.tracto or "PENDIENTE",
             "activo": ch.es_activo,
             "dias": dias,
@@ -1229,10 +1321,12 @@ def api_dashboard():
         "fecha_foco_cl": formatear_fecha_cl(foco_iso),
         "fecha_sabado": sab_iso,
         "fecha_sabado_cl": formatear_fecha_cl(sab_iso),
+        "ultima_sync": LAST_SYNC_INFO,
         "feriados": feriados_mes,
         "estados_ausencia": ESTADOS_AUSENCIA,
         "kpis": {
             "en_ruta_hoy": en_ruta_hoy_cnt,
+            "libres_hoy": libres_hoy_cnt,
             "ausentes_hoy": ausentes_hoy_cnt,
             "viajaron_sabado": len(viajaron_sabado),
             "despachos_mes": despachos_mes,
@@ -1309,6 +1403,8 @@ def agregar_feriado():
 def actualizar_flota(chofer_id):
     data = request.get_json(force=True)
     ch = Chofer.query.get_or_404(chofer_id)
+    if "nombre_completo" in data and data["nombre_completo"].strip():
+        ch.nombre_completo = _title_case_es(data["nombre_completo"].strip())
     if "tracto" in data:
         ch.tracto = data["tracto"].strip().upper() or "PENDIENTE"
     if "remolque" in data:
@@ -1387,7 +1483,7 @@ def recomendar_reemplazos():
                 candidatos.append({
                     "chofer_id": ch.id,
                     "trio": ch.trio,
-                    "nombre": ch.nombre_corto,
+                    "nombre": ch.nombre_display,
                     "tracto": ch.tracto or "PENDIENTE",
                     "horas_acumuladas": round(h_mes, 1),
                     "holgura": round(MAX_CONDUCCION_MES - h_mes, 1),
@@ -1407,70 +1503,111 @@ HTML_TEMPLATE = """<!DOCTYPE html>
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>TMS Flota CMPC — Coordinación & Art. 25 bis</title>
-  <link href="https://fonts.googleapis.com/css2?family=Roboto:wght@400;500;700&display=swap" rel="stylesheet">
+  <title>TMS Pro — Gestión de Flota & Cumplimiento Art. 25 bis</title>
+  <link href="https://fonts.googleapis.com/css2?family=Roboto:wght@400;500;700;900&display=swap" rel="stylesheet">
   <style>
     :root {
-      --bg: #0b1120; --card: #131c31; --card2: #0f172a; --border: #23304d; --text: #f1f5f9;
-      --muted: #94a3b8; --blue: #2563eb; --green: #10b981; --amber: #f59e0b; --red: #ef4444;
+      --bg: #090d16; --surface: #111827; --surface2: #1a2234; --border: #263147;
+      --text: #f8fafc; --muted: #94a3b8; --accent: #f97316; --accent-hover: #ea580c;
+      --blue: #3b82f6; --green: #10b981; --amber: #f59e0b; --red: #ef4444; --purple: #8b5cf6;
     }
     * { box-sizing: border-box; font-family: 'Roboto', sans-serif; }
-    body { margin: 0; background: var(--bg); color: var(--text); padding: 18px; }
-    .topbar { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px; margin-bottom: 16px; }
-    .brand { display: flex; align-items: center; gap: 12px; }
-    .logo { background: #ea580c; color: #fff; font-weight: 700; padding: 10px 14px; border-radius: 10px; letter-spacing: .5px; }
+    body { margin: 0; background: var(--bg); color: var(--text); }
+    .navbar {
+      background: linear-gradient(90deg, #0f172a 0%, #172033 100%);
+      border-bottom: 1px solid var(--border); padding: 14px 24px;
+      display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 14px;
+    }
+    .brand { display: flex; align-items: center; gap: 14px; }
+    .logo-box {
+      background: linear-gradient(135deg, #f97316, #ea580c); color: #fff;
+      font-weight: 900; font-size: 16px; padding: 10px 14px; border-radius: 10px;
+      box-shadow: 0 4px 14px rgba(249, 115, 22, 0.35); letter-spacing: .6px;
+    }
+    .live-pill {
+      display: inline-flex; align-items: center; gap: 6px; font-size: 11px; font-weight: 700;
+      padding: 4px 10px; border-radius: 999px; background: rgba(16, 185, 129, 0.14); color: #34d399;
+      border: 1px solid rgba(16, 185, 129, 0.3);
+    }
+    .pulse-dot { width: 8px; height: 8px; border-radius: 50%; background: #10b981; animation: pulse 1.8s infinite; }
+    @keyframes pulse { 0% { opacity: 1; transform: scale(1); } 50% { opacity: .4; transform: scale(1.25); } 100% { opacity: 1; transform: scale(1); } }
     .controls { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
-    select, input, button { background: var(--card); color: var(--text); border: 1px solid var(--border); padding: 8px 12px; border-radius: 8px; font-size: 13px; }
-    button { cursor: pointer; font-weight: 500; transition: opacity .15s; }
-    button:hover { opacity: .9; }
-    .btn-primary { background: var(--blue); border-color: var(--blue); }
-    .btn-orange { background: #ea580c; border-color: #ea580c; }
-    .btn-green { background: #059669; border-color: #059669; }
-    .tabs { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 16px; border-bottom: 1px solid var(--border); padding-bottom: 10px; }
-    .tab { padding: 9px 15px; border-radius: 8px; background: var(--card); border: 1px solid var(--border); color: var(--muted); }
-    .tab.active { background: var(--blue); color: #fff; border-color: var(--blue); }
-    .kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 12px; margin-bottom: 18px; }
-    .kpi { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 14px; }
-    .kpi-title { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: .5px; }
-    .kpi-val { font-size: 24px; font-weight: 700; margin: 6px 0 4px; }
+    select, input, button {
+      background: var(--surface2); color: var(--text); border: 1px solid var(--border);
+      padding: 8px 12px; border-radius: 8px; font-size: 13px; outline: none;
+    }
+    select:focus, input:focus { border-color: var(--accent); }
+    button { cursor: pointer; font-weight: 500; transition: all .15s ease; }
+    button:hover { filter: brightness(1.08); }
+    .btn-accent { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 700; }
+    .btn-primary { background: var(--blue); border-color: var(--blue); color: #fff; }
+    .btn-green { background: #059669; border-color: #059669; color: #fff; }
+    .container { max-width: 1560px; margin: 0 auto; padding: 18px 24px; }
+    .tabs { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 18px; }
+    .tab {
+      padding: 10px 16px; border-radius: 10px; background: var(--surface);
+      border: 1px solid var(--border); color: var(--muted); font-weight: 500;
+    }
+    .tab.active {
+      background: linear-gradient(135deg, #f97316, #ea580c); color: #fff;
+      border-color: var(--accent); box-shadow: 0 4px 12px rgba(249, 115, 22, 0.25);
+    }
+    .kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(185px, 1fr)); gap: 14px; margin-bottom: 20px; }
+    .kpi {
+      background: var(--surface); border: 1px solid var(--border); border-radius: 12px;
+      padding: 15px 16px; position: relative; overflow: hidden;
+    }
+    .kpi::before { content: ""; position: absolute; top: 0; left: 0; right: 0; height: 3px; background: var(--kpi-color, var(--accent)); }
+    .kpi-title { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: .6px; font-weight: 700; }
+    .kpi-val { font-size: 26px; font-weight: 900; margin: 6px 0 4px; }
     .kpi-sub { font-size: 12px; color: var(--muted); }
-    .grid-main { display: grid; grid-template-columns: 1.5fr 1fr; gap: 16px; }
-    @media (max-width: 1000px) { .grid-main { grid-template-columns: 1fr; } }
-    .panel { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 16px; overflow-x: auto; margin-bottom: 16px; }
-    .panel-hdr { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; }
-    .alerta-group { background: var(--card2); border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px; margin-bottom: 10px; }
-    .alerta-group-hdr { display: flex; justify-content: space-between; align-items: center; cursor: pointer; font-weight: 500; font-size: 13px; }
+    .grid-main { display: grid; grid-template-columns: 1.6fr 1fr; gap: 18px; }
+    @media (max-width: 1080px) { .grid-main { grid-template-columns: 1fr; } }
+    .panel { background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 16px; overflow-x: auto; margin-bottom: 16px; }
+    .panel-hdr { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px; margin-bottom: 12px; }
+    .panel-title { margin: 0; font-size: 15px; font-weight: 700; display: flex; align-items: center; gap: 8px; }
+    table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+    th, td { padding: 9px 10px; border-bottom: 1px solid var(--border); text-align: left; white-space: nowrap; }
+    th { color: var(--muted); font-weight: 700; font-size: 11px; text-transform: uppercase; letter-spacing: .4px; background: var(--surface2); position: sticky; top: 0; z-index: 2; }
+    tr:hover td { background: rgba(255,255,255,0.02); }
+    .badge { padding: 3px 9px; border-radius: 999px; font-size: 11px; font-weight: 700; display: inline-block; }
+    .ok { background: rgba(16,185,129,.18); color: #34d399; border: 1px solid rgba(16,185,129,.3); }
+    .ruta { background: rgba(59,130,246,.2); color: #60a5fa; border: 1px solid rgba(59,130,246,.35); }
+    .ret { background: rgba(249,115,22,.2); color: #fb923c; border: 1px solid rgba(249,115,22,.35); }
+    .bad { background: rgba(239,68,68,.2); color: #f87171; border: 1px solid rgba(239,68,68,.35); }
+    .lib { background: rgba(148,163,184,.12); color: #94a3b8; }
+    .trio-tag { background: #1e293b; color: #f97316; font-weight: 700; padding: 3px 7px; border-radius: 6px; font-size: 11px; border: 1px solid #334155; }
+    .prog-bar { width: 85px; height: 6px; background: #1e293b; border-radius: 999px; overflow: hidden; display: inline-block; vertical-align: middle; margin-left: 6px; }
+    .prog-fill { height: 100%; border-radius: 999px; }
+    .alerta-group { background: var(--surface2); border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px; margin-bottom: 10px; }
+    .alerta-group-hdr { display: flex; justify-content: space-between; align-items: center; cursor: pointer; font-weight: 700; font-size: 13px; }
     .alerta-item { font-size: 12.5px; padding: 7px 10px; margin-top: 6px; border-radius: 6px; border-left: 3px solid var(--amber); background: rgba(245,158,11,.08); }
     .alerta-item.CRITICA { border-left-color: var(--red); background: rgba(239,68,68,.12); }
-    .alerta-item.ALTA { border-left-color: #f97316; background: rgba(249,115,22,.10); }
-    table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
-    th, td { padding: 8px 10px; border-bottom: 1px solid var(--border); text-align: left; white-space: nowrap; }
-    th { color: var(--muted); font-weight: 500; background: var(--card2); position: sticky; top: 0; z-index: 2; }
-    .badge { padding: 3px 8px; border-radius: 999px; font-size: 11px; font-weight: 700; display: inline-block; }
-    .ok { background: rgba(16,185,129,.18); color: #34d399; }
-    .ruta { background: rgba(37,99,235,.22); color: #60a5fa; }
-    .ret { background: rgba(245,158,11,.22); color: #fbbf24; }
-    .bad { background: rgba(239,68,68,.22); color: #f87171; }
-    .lib { background: rgba(148,163,184,.12); color: #94a3b8; }
+    .alerta-item.ALTA { border-left-color: var(--accent); background: rgba(249,115,22,.10); }
     .hidden { display: none !important; }
-    .cell-btn { padding: 4px 6px; font-size: 11px; border-radius: 5px; min-width: 44px; text-align: center; border: 1px solid transparent; }
-    .cell-btn:hover { border-color: #fff; }
-    .sticky-col { position: sticky; left: 0; background: var(--card); z-index: 1; }
-    .sticky-col-2 { position: sticky; left: 48px; background: var(--card); z-index: 1; }
-    .modal-bg { position: fixed; inset: 0; background: rgba(0,0,0,.65); display: flex; align-items: center; justify-content: center; z-index: 50; }
-    .modal { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 20px; width: 380px; max-width: 92vw; }
+    .cell-btn { padding: 4px 6px; font-size: 10.5px; font-weight: 700; border-radius: 5px; min-width: 44px; text-align: center; border: 1px solid transparent; }
+    .cell-btn:hover { border-color: #fff; transform: scale(1.05); }
+    .sticky-col { position: sticky; left: 0; background: var(--surface); z-index: 1; }
+    .sticky-col-2 { position: sticky; left: 54px; background: var(--surface); z-index: 1; }
+    .modal-bg { position: fixed; inset: 0; background: rgba(0,0,0,.7); display: flex; align-items: center; justify-content: center; z-index: 50; }
+    .modal { background: var(--surface); border: 1px solid var(--border); border-radius: 14px; padding: 20px; width: 400px; max-width: 92vw; }
     .form-row { margin-bottom: 10px; }
     .form-row label { display: block; font-size: 12px; color: var(--muted); margin-bottom: 4px; }
     .form-row input, .form-row select { width: 100%; }
   </style>
 </head>
 <body>
-  <div class="topbar">
+  <div class="navbar">
     <div class="brand">
-      <div class="logo">TMS</div>
+      <div class="logo-box">TMS PRO</div>
       <div>
-        <div style="font-size:18px;font-weight:700;">Coordinación Flota CMPC & Art. 25 bis</div>
-        <div id="subtituloOperativo" style="font-size:12px;color:var(--muted);">Cargando estado operativo...</div>
+        <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+          <span style="font-size:18px;font-weight:900;">Control Operacional Flota CMPC</span>
+          <span class="live-pill" id="livePill" onclick="toggleAutoRefresh()" style="cursor:pointer;" title="Clic para activar/pausar actualización automática cada 60s">
+            <span class="pulse-dot"></span> <span id="liveText">AUTO-ACTUALIZACIÓN ON</span>
+          </span>
+        </div>
+        <div id="subtituloOperativo" style="font-size:12px;color:var(--muted);margin-top:2px;">Cargando telemetría y programación...</div>
       </div>
     </div>
     <div class="controls">
@@ -1479,137 +1616,140 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         <option value="2026-12">Diciembre 2026</option>
         <option value="2027-01">Enero 2027</option>
       </select>
-      <input type="date" id="fechaFocoInput" title="Fecha operativa a consultar" onchange="cargarTodo()" />
-      <button class="btn-orange" id="btnSyncTop" onclick="sincronizarDrive()">Sincronizar Drive (JSON)</button>
+      <input type="date" id="fechaFocoInput" title="Fecha operativa" onchange="cargarTodo()" />
+      <button class="btn-accent" id="btnSyncTop" onclick="sincronizarDrive()">Sincronizar Drive (JSON)</button>
       <button class="btn-green" onclick="copiarWhatsapp()">Reporte WhatsApp</button>
     </div>
   </div>
 
-  <div class="tabs">
-    <button class="tab active" onclick="verTab('hoy', this)">1. Coordinación Hoy & Sábado</button>
-    <button class="tab" onclick="verTab('matriz', this)">2. Programación 11 Tríos</button>
-    <button class="tab" onclick="verTab('art25', this)">3. Art. 25 bis, Viáticos & Feriados</button>
-    <button class="tab" onclick="verTab('flota', this)">4. Flota & Patentes</button>
-    <button class="tab" onclick="verTab('drive', this)">5. Auditoría Drive & Contingencias</button>
-  </div>
+  <div class="container">
+    <div class="tabs">
+      <button class="tab active" onclick="verTab('hoy', this)">1. Coordinación Hoy & Sábado</button>
+      <button class="tab" onclick="verTab('matriz', this)">2. Programación 11 Tríos</button>
+      <button class="tab" onclick="verTab('art25', this)">3. Art. 25 bis, Viáticos & Feriados</button>
+      <button class="tab" onclick="verTab('flota', this)">4. Flota & Nombres Completos</button>
+      <button class="tab" onclick="verTab('drive', this)">5. Auditoría Drive & Contingencias</button>
+    </div>
 
-  <div class="kpis" id="kpiContainer"></div>
+    <div class="kpis" id="kpiContainer"></div>
 
-  <!-- TAB 1: COORDINACIÓN HOY, SÁBADO Y ALERTAS ORGÁNICAS -->
-  <div id="tab-hoy">
-    <div class="grid-main">
-      <div class="panel">
-        <div class="panel-hdr">
-          <h3 style="margin:0;">Estado en Vivo de la Flota (<span id="lblFechaFoco">--</span>)</h3>
-          <div style="display:flex;gap:8px;flex-wrap:wrap;">
-            <select id="filtroEstadoHoy" onchange="renderOperacionHoy()">
-              <option value="TODOS">Todos los conductores</option>
-              <option value="RUTA">Solo En Ruta / Retorno Hoy</option>
-              <option value="SABADO">Viajaron el Sábado</option>
-              <option value="LIBRE">Libres / Disponibles Hoy</option>
-              <option value="AUSENCIA">Con Permiso / Licencia / Taller</option>
-            </select>
-          </div>
-        </div>
-        <table>
-          <thead>
-            <tr>
-              <th>Trío</th><th>Conductor</th><th>Tracto / Remolque</th>
-              <th>Estado Hoy</th><th>Destino / OT Hoy</th><th>Sábado (<span id="lblFechaSab">--</span>)</th><th>Acción</th>
-            </tr>
-          </thead>
-          <tbody id="hoyBody"></tbody>
-        </table>
-      </div>
-
-      <div>
+    <!-- TAB 1: COORDINACIÓN EN VIVO -->
+    <div id="tab-hoy">
+      <div class="grid-main">
         <div class="panel">
           <div class="panel-hdr">
-            <h3 style="margin:0;">Viajaron el Sábado (<span id="cntSabado">0</span>)</h3>
-            <span class="badge ret" id="badgeFechaSab">--</span>
+            <h3 class="panel-title">Flota en Operación — <span id="lblFechaFoco" style="color:var(--accent);">--</span></h3>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;">
+              <input type="text" id="buscadorChofer" placeholder="Buscar conductor o patente..." oninput="renderOperacionHoy()" style="width:190px;" />
+              <select id="filtroEstadoHoy" onchange="renderOperacionHoy()">
+                <option value="TODOS">Todos los conductores</option>
+                <option value="RUTA">En Ruta / Retorno Hoy</option>
+                <option value="SABADO">Viajaron el Sábado</option>
+                <option value="LIBRE">Libres / Disponibles Hoy</option>
+                <option value="AUSENCIA">Ausencias (Permiso / Licencia)</option>
+              </select>
+            </div>
           </div>
-          <div id="listaSabado" style="font-size:12.5px;"></div>
+          <table>
+            <thead>
+              <tr>
+                <th>Trío</th><th>Conductor</th><th>Tracto / Remolque</th>
+                <th>Estado Hoy</th><th>Ruta / Destino / OT</th><th>Sábado (<span id="lblFechaSab">--</span>)</th><th>Turno</th>
+              </tr>
+            </thead>
+            <tbody id="hoyBody"></tbody>
+          </table>
         </div>
 
-        <div class="panel">
-          <div class="panel-hdr">
-            <h3 style="margin:0;">Alertas Agrupadas (<span id="alertCount">0</span>)</h3>
+        <div>
+          <div class="panel">
+            <div class="panel-hdr">
+              <h3 class="panel-title">Viajaron el Sábado (<span id="cntSabado">0</span>)</h3>
+              <span class="badge ret" id="badgeFechaSab">--</span>
+            </div>
+            <div id="listaSabado" style="font-size:12.5px;"></div>
           </div>
-          <div id="alertList"></div>
-        </div>
 
-        <div class="panel">
-          <div class="panel-hdr">
-            <h3 style="margin:0;">Reemplazos Disponibles</h3>
+          <div class="panel">
+            <div class="panel-hdr">
+              <h3 class="panel-title">Centro de Alertas (<span id="alertCount">0</span>)</h3>
+            </div>
+            <div id="alertList"></div>
           </div>
-          <div id="reempList"></div>
+
+          <div class="panel">
+            <div class="panel-hdr">
+              <h3 class="panel-title">Reemplazos Disponibles Hoy</h3>
+            </div>
+            <div id="reempList"></div>
+          </div>
         </div>
       </div>
     </div>
-  </div>
 
-  <!-- TAB 2: MATRIZ SIMPLIFICADA DE 11 TRÍOS -->
-  <div id="tab-matriz" class="panel hidden">
-    <div class="panel-hdr">
-      <div>
-        <h3 style="margin:0;">Malla Mensual — 11 Tríos & Ausencias</h3>
-        <div style="font-size:12px;color:var(--muted);">Haz clic en cualquier día para asignar Ruta, Retorno, Libre o Ausencia ($11.000/día).</div>
+    <!-- TAB 2: MATRIZ MENSUAL -->
+    <div id="tab-matriz" class="panel hidden">
+      <div class="panel-hdr">
+        <div>
+          <h3 class="panel-title">Malla Mensual — 11 Tríos & Ausencias</h3>
+          <div style="font-size:12px;color:var(--muted);">Haz clic en cualquier día para asignar Ruta, Retorno, Libre o Ausencia ($11.000/día).</div>
+        </div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;">
+          <select id="filtroTrioMatriz" onchange="renderMatriz()">
+            <option value="TODOS">Todos los Tríos</option>
+          </select>
+          <input type="date" id="feriadoManualInput" title="Agregar feriado manual" />
+          <button onclick="agregarFeriado()">+ Feriado ($40k)</button>
+        </div>
       </div>
-      <div style="display:flex;gap:8px;flex-wrap:wrap;">
-        <select id="filtroTrioMatriz" onchange="renderMatriz()">
-          <option value="TODOS">Todos los Tríos</option>
-        </select>
-        <input type="date" id="feriadoManualInput" title="Agregar feriado manual" />
-        <button onclick="agregarFeriado()">+ Feriado ($40k)</button>
-      </div>
+      <div id="matrizWrap"></div>
     </div>
-    <div id="matrizWrap"></div>
-  </div>
 
-  <!-- TAB 3: CONTROL ART 25 BIS -->
-  <div id="tab-art25" class="panel hidden">
-    <h3 style="margin-top:0;">Control Mensual Art. 25 bis: Conducción (180h), Espera (88h), Viáticos ($11k) y Feriados ($40k)</h3>
-    <table>
-      <thead>
-        <tr>
-          <th>Trío</th><th>Conductor</th><th>Tracto / Remolque</th><th>Vueltas</th>
-          <th>Manejo (180h)</th><th>Saldo</th><th>Espera (88h)</th><th>Descanso</th>
-          <th>Dom. Libres</th><th>Ausencias</th><th>Viático Desc.</th><th>Feriados</th><th>Bono Feriado</th><th>Estado</th>
-        </tr>
-      </thead>
-      <tbody id="art25Body"></tbody>
-    </table>
-  </div>
-
-  <!-- TAB 4: FLOTA -->
-  <div id="tab-flota" class="panel hidden">
-    <h3 style="margin-top:0;">Maestra de Flota, Tractos y Semirremolques</h3>
-    <table>
-      <thead><tr><th>Trío</th><th>Conductor</th><th>Equipo</th><th>Tracto</th><th>Remolque</th><th>Estado</th><th>Guardar</th></tr></thead>
-      <tbody id="flotaBody"></tbody>
-    </table>
-  </div>
-
-  <!-- TAB 5: AUDITORÍA DRIVE & CONTINGENCIAS -->
-  <div id="tab-drive" class="panel hidden">
-    <div class="panel-hdr">
-      <div>
-        <h3 style="margin:0;">Sincronización Google Drive (COORDINACION_CMCP.xlsx & CMPC)</h3>
-        <div id="driveSyncStatus" style="font-size:12px;color:var(--muted);margin-top:4px;">Pulsa "Sincronizar Drive (JSON)" para importar los viajes del mes seleccionado.</div>
-      </div>
-      <button class="btn-orange" onclick="sincronizarDrive()">Sincronizar Drive (JSON)</button>
+    <!-- TAB 3: ART. 25 BIS -->
+    <div id="tab-art25" class="panel hidden">
+      <h3 class="panel-title" style="margin-bottom:12px;">Control Mensual Art. 25 bis — Conducción (180h), Espera (88h), Viáticos ($11k) y Feriados ($40k)</h3>
+      <table>
+        <thead>
+          <tr>
+            <th>Trío</th><th>Conductor</th><th>Tracto / Remolque</th><th>Vueltas</th>
+            <th>Manejo (180h)</th><th>Saldo</th><th>Espera (88h)</th><th>Descanso</th>
+            <th>Dom. Libres</th><th>Ausencias</th><th>Viático Desc.</th><th>Feriados</th><th>Bono Feriado</th><th>Estado</th>
+          </tr>
+        </thead>
+        <tbody id="art25Body"></tbody>
+      </table>
     </div>
-    <div id="driveAlertsBox" style="margin-bottom:14px;"></div>
-    <h4 style="margin:10px 0 8px;">Registros Sincronizados en el Mes (DD-MM-YYYY)</h4>
-    <table>
-      <thead><tr><th>Fecha</th><th>Fuente</th><th>Hoja</th><th>Chofer TMS</th><th>Trío</th><th>Patente</th><th>OT</th><th>Estado</th></tr></thead>
-      <tbody id="driveCrucesBody"><tr><td colspan="8" style="color:var(--muted);">Aún no sincronizado en esta sesión.</td></tr></tbody>
-    </table>
-    <h4 style="margin:18px 0 8px;">Bitácora de Contingencias</h4>
-    <table>
-      <thead><tr><th>Fecha</th><th>Tipo</th><th>Chofer Afectado</th><th>Unidad</th><th>Solución</th><th>Estado</th></tr></thead>
-      <tbody id="contBody"></tbody>
-    </table>
+
+    <!-- TAB 4: FLOTA Y NOMBRES COMPLETOS -->
+    <div id="tab-flota" class="panel hidden">
+      <h3 class="panel-title" style="margin-bottom:12px;">Maestra de Conductores (Nombres Completos) & Flota</h3>
+      <table>
+        <thead><tr><th>Trío</th><th>Nombre Completo</th><th>Equipo</th><th>Tracto</th><th>Remolque</th><th>Estado</th><th>Guardar</th></tr></thead>
+        <tbody id="flotaBody"></tbody>
+      </table>
+    </div>
+
+    <!-- TAB 5: AUDITORÍA DRIVE -->
+    <div id="tab-drive" class="panel hidden">
+      <div class="panel-hdr">
+        <div>
+          <h3 class="panel-title">Sincronización Google Drive (COORDINACION_CMCP.xlsx & CMPC)</h3>
+          <div id="driveSyncStatus" style="font-size:12px;color:var(--muted);margin-top:4px;">Pulsa "Sincronizar Drive (JSON)" para importar los viajes del mes seleccionado.</div>
+        </div>
+        <button class="btn-accent" onclick="sincronizarDrive()">Sincronizar Drive (JSON)</button>
+      </div>
+      <div id="driveAlertsBox" style="margin-bottom:14px;"></div>
+      <h4 style="margin:10px 0 8px;">Viajes Sincronizados en el Mes (DD-MM-YYYY)</h4>
+      <table>
+        <thead><tr><th>Fecha</th><th>Fuente</th><th>Hoja</th><th>Conductor</th><th>Trío</th><th>Patente</th><th>OT</th><th>Destino</th><th>Estado</th></tr></thead>
+        <tbody id="driveCrucesBody"><tr><td colspan="9" style="color:var(--muted);">Pulsa "Sincronizar Drive (JSON)" para cargar los viajes desde Drive.</td></tr></tbody>
+      </table>
+      <h4 style="margin:18px 0 8px;">Bitácora de Contingencias</h4>
+      <table>
+        <thead><tr><th>Fecha</th><th>Tipo</th><th>Chofer Afectado</th><th>Unidad</th><th>Solución</th><th>Estado</th></tr></thead>
+        <tbody id="contBody"></tbody>
+      </table>
+    </div>
   </div>
 
   <!-- MODAL EDICIÓN RÁPIDA DE TURNO -->
@@ -1639,7 +1779,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       <div class="form-row"><label>Destino / Ruta</label><input type="text" id="mDestino"></div>
       <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:14px;">
         <button onclick="cerrarModal()">Cancelar</button>
-        <button class="btn-primary" onclick="guardarModalTurno()">Guardar Turno</button>
+        <button class="btn-accent" onclick="guardarModalTurno()">Guardar Turno</button>
       </div>
     </div>
   </div>
@@ -1647,6 +1787,12 @@ HTML_TEMPLATE = """<!DOCTYPE html>
 <script>
 let DATA = null;
 let MODAL_CTX = null;
+let AUTO_REFRESH = true;
+
+function toggleAutoRefresh() {
+  AUTO_REFRESH = !AUTO_REFRESH;
+  document.getElementById('liveText').textContent = AUTO_REFRESH ? 'AUTO-ACTUALIZACIÓN ON' : 'AUTO-ACTUALIZACIÓN PAUSADA';
+}
 
 function verTab(id, btn) {
   document.querySelectorAll('.tab').forEach(b => b.classList.remove('active'));
@@ -1674,8 +1820,9 @@ async function cargarTodo() {
   document.getElementById('lblFechaFoco').textContent = DATA.fecha_foco_cl;
   document.getElementById('lblFechaSab').textContent = DATA.fecha_sabado_cl;
   document.getElementById('badgeFechaSab').textContent = DATA.fecha_sabado_cl;
+  const syncTxt = DATA.ultima_sync && DATA.ultima_sync.timestamp ? ` • Sync Drive: ${DATA.ultima_sync.timestamp}` : '';
   document.getElementById('subtituloOperativo').textContent =
-    `Hoy: ${DATA.fecha_foco_cl} • Sábado: ${DATA.fecha_sabado_cl} • ${DATA.kpis.en_ruta_hoy} en ruta • ${DATA.kpis.viajaron_sabado} viajaron sábado`;
+    `Hoy: ${DATA.fecha_foco_cl} • Sábado: ${DATA.fecha_sabado_cl} • ${DATA.kpis.en_ruta_hoy} en ruta • ${DATA.kpis.viajaron_sabado} viajaron sábado${syncTxt}`;
 
   poblarFiltroTrios();
   renderKPIs();
@@ -1701,11 +1848,11 @@ function poblarFiltroTrios() {
 function renderKPIs() {
   const k = DATA.kpis;
   document.getElementById('kpiContainer').innerHTML = `
-    <div class="kpi"><div class="kpi-title">En Ruta Hoy (${DATA.fecha_foco_cl})</div><div class="kpi-val" style="color:#60a5fa;">${k.en_ruta_hoy}</div><div class="kpi-sub">${k.ausentes_hoy} con ausencia hoy</div></div>
-    <div class="kpi"><div class="kpi-title">Viajaron Sábado (${DATA.fecha_sabado_cl})</div><div class="kpi-val" style="color:#fbbf24;">${k.viajaron_sabado}</div><div class="kpi-sub">Turnos activos sábado</div></div>
-    <div class="kpi"><div class="kpi-title">Despachos Mes</div><div class="kpi-val" style="color:#38bdf8;">${k.despachos_mes}</div><div class="kpi-sub">Meta: 15/día Lun-Sáb</div></div>
-    <div class="kpi"><div class="kpi-title">Cumplen Art. 25 bis</div><div class="kpi-val" style="color:${k.sobre_tope?'#fbbf24':'#34d399'};">${k.cumplen_art25}/${k.total_activos}</div><div class="kpi-sub">Máx: ${k.max_conduccion}h / 180h</div></div>
-    <div class="kpi"><div class="kpi-title">Bono Feriados ($40k)</div><div class="kpi-val" style="color:#34d399;">$${k.total_bono_feriados.toLocaleString('es-CL')}</div><div class="kpi-sub">Viáticos desc: -$${k.total_viaticos_descontados.toLocaleString('es-CL')}</div></div>
+    <div class="kpi" style="--kpi-color:#3b82f6;"><div class="kpi-title">En Ruta Hoy (${DATA.fecha_foco_cl})</div><div class="kpi-val" style="color:#60a5fa;">${k.en_ruta_hoy}</div><div class="kpi-sub">${k.libres_hoy} libres • ${k.ausentes_hoy} ausentes</div></div>
+    <div class="kpi" style="--kpi-color:#f97316;"><div class="kpi-title">Viajaron Sábado (${DATA.fecha_sabado_cl})</div><div class="kpi-val" style="color:#fb923c;">${k.viajaron_sabado}</div><div class="kpi-sub">Turnos registrados sábado</div></div>
+    <div class="kpi" style="--kpi-color:#06b6d4;"><div class="kpi-title">Despachos del Mes</div><div class="kpi-val" style="color:#38bdf8;">${k.despachos_mes}</div><div class="kpi-sub">Meta: 15/día Lun-Sáb</div></div>
+    <div class="kpi" style="--kpi-color:#10b981;"><div class="kpi-title">Cumplen Art. 25 bis</div><div class="kpi-val" style="color:${k.sobre_tope?'#fbbf24':'#34d399'};">${k.cumplen_art25}/${k.total_activos}</div><div class="kpi-sub">Máx: ${k.max_conduccion}h / 180h</div></div>
+    <div class="kpi" style="--kpi-color:#8b5cf6;"><div class="kpi-title">Bono Feriados ($40k)</div><div class="kpi-val" style="color:#34d399;">$${k.total_bono_feriados.toLocaleString('es-CL')}</div><div class="kpi-sub">Viáticos desc: -$${k.total_viaticos_descontados.toLocaleString('es-CL')}</div></div>
   `;
 }
 
@@ -1718,7 +1865,9 @@ function badgeEstado(est, enRuta, esAus) {
 
 function renderOperacionHoy() {
   const filtro = document.getElementById('filtroEstadoHoy').value;
+  const q = (document.getElementById('buscadorChofer').value || '').toLowerCase().trim();
   const lista = DATA.operacion_hoy.filter(o => {
+    if (q && !o.nombre.toLowerCase().includes(q) && !o.tracto.toLowerCase().includes(q) && !o.trio.toLowerCase().includes(q)) return false;
     if (filtro === 'RUTA') return o.en_ruta;
     if (filtro === 'SABADO') return o.viajo_sabado;
     if (filtro === 'LIBRE') return !o.en_ruta && !o.es_ausencia && o.activo;
@@ -1728,13 +1877,13 @@ function renderOperacionHoy() {
 
   document.getElementById('hoyBody').innerHTML = lista.map(o => `
     <tr>
-      <td><strong>${o.trio}</strong></td>
-      <td>${o.nombre}</td>
+      <td><span class="trio-tag">${o.trio}</span></td>
+      <td><strong>${o.nombre}</strong></td>
       <td>${o.tracto} / ${o.remolque}</td>
       <td>${badgeEstado(o.estado_hoy, o.en_ruta, o.es_ausencia)}</td>
-      <td>${o.destino_hoy || o.ot_hoy ? `${o.destino_hoy} ${o.ot_hoy ? '(OT ' + o.ot_hoy + ')' : ''}` : '<span style="color:var(--muted);">-</span>'}</td>
+      <td>${o.destino_hoy || o.ot_hoy ? `${o.destino_hoy} ${o.ot_hoy ? '<span style="color:#60a5fa;">(OT ' + o.ot_hoy + ')</span>' : ''}` : '<span style="color:var(--muted);">-</span>'}</td>
       <td>${o.viajo_sabado ? `<span class="badge ok">${o.estado_sabado}</span> ${o.destino_sabado}` : '<span style="color:var(--muted);">No viajó</span>'}</td>
-      <td><button class="cell-btn" style="background:var(--card2);" onclick="abrirModal(${o.chofer_id},'${o.nombre}','${DATA.fecha_foco}','${DATA.fecha_foco_cl}','${o.estado_hoy}',${o.horas_hoy},4,4,'${o.ot_hoy}','${o.destino_hoy}')">Editar</button></td>
+      <td><button class="cell-btn" style="background:var(--surface2);color:var(--text);" onclick="abrirModal(${o.chofer_id},'${o.nombre.replace(/'/g,"\\'")}','${DATA.fecha_foco}','${DATA.fecha_foco_cl}','${o.estado_hoy}',${o.horas_hoy},4,4,'${o.ot_hoy}','${o.destino_hoy.replace(/'/g,"\\'")}')">Editar</button></td>
     </tr>
   `).join('');
 }
@@ -1743,18 +1892,18 @@ function renderViajaronSabado() {
   const vs = DATA.viajaron_sabado;
   document.getElementById('cntSabado').textContent = vs.length;
   document.getElementById('listaSabado').innerHTML = vs.length
-    ? vs.map(v => `<div style="padding:6px 0;border-bottom:1px solid var(--border);display:flex;justify-content:space-between;gap:8px;">
-        <span><strong>${v.trio}</strong> ${v.nombre} (${v.tracto})</span>
-        <span style="color:#fbbf24;">${v.destino || v.estado}</span>
+    ? vs.map(v => `<div style="padding:7px 0;border-bottom:1px solid var(--border);display:flex;justify-content:space-between;align-items:center;gap:8px;">
+        <span><span class="trio-tag">${v.trio}</span> <strong>${v.nombre}</strong> (${v.tracto})</span>
+        <span style="color:#fb923c;font-weight:500;">${v.destino || v.estado}</span>
       </div>`).join('')
-    : '<div style="color:var(--muted);">Sin movimientos registrados ese sábado. Pulsa "Sincronizar Drive (JSON)" si aún no importas la planilla.</div>';
+    : '<div style="color:var(--muted);">Sin viajes registrados ese sábado. Pulsa "Sincronizar Drive (JSON)" para traer los movimientos desde las planillas.</div>';
 }
 
 function renderAlertasOrganicas() {
   const visibles = DATA.alertas.filter(a => a.tipo !== 'PATENTE_PENDIENTE');
   document.getElementById('alertCount').textContent = visibles.length;
   if (!visibles.length) {
-    document.getElementById('alertList').innerHTML = '<div class="badge ok">Operación limpia — Sin infracciones Art. 25 bis</div>';
+    document.getElementById('alertList').innerHTML = '<div class="badge ok">Operación en cumplimiento — Sin alertas Art. 25 bis</div>';
     return;
   }
   const grupos = {};
@@ -1778,14 +1927,19 @@ function renderAlertasOrganicas() {
 }
 
 function renderArt25() {
-  document.getElementById('art25Body').innerHTML = DATA.conductores.map(c => `
+  document.getElementById('art25Body').innerHTML = DATA.conductores.map(c => {
+    const barColor = c.horas_conduccion > 180 ? '#ef4444' : (c.horas_conduccion > 155 ? '#f59e0b' : '#10b981');
+    return `
     <tr>
-      <td><strong>${c.trio}</strong></td>
-      <td>${c.nombre}</td>
+      <td><span class="trio-tag">${c.trio}</span></td>
+      <td><strong>${c.nombre}</strong></td>
       <td>${c.tracto} / ${c.remolque}</td>
       <td>${c.vueltas}</td>
-      <td style="color:${c.horas_conduccion>180?'#f87171':'#f1f5f9'};font-weight:700;">${c.horas_conduccion} h</td>
-      <td style="color:${c.saldo_conduccion<0?'#f87171':'#34d399'};">${c.saldo_conduccion>=0?'+':''}${c.saldo_conduccion} h</td>
+      <td>
+        <strong style="color:${barColor};">${c.horas_conduccion} h</strong>
+        <div class="prog-bar"><div class="prog-fill" style="width:${c.pct_conduccion}%;background:${barColor};"></div></div>
+      </td>
+      <td style="color:${c.saldo_conduccion<0?'#f87171':'#34d399'};font-weight:700;">${c.saldo_conduccion>=0?'+':''}${c.saldo_conduccion} h</td>
       <td style="color:${c.horas_espera>88?'#f87171':'#fbbf24'};">${c.horas_espera} h</td>
       <td>${c.horas_descanso} h</td>
       <td>${c.domingos_libres}</td>
@@ -1795,7 +1949,7 @@ function renderArt25() {
       <td style="color:#34d399;">+$${c.bono_feriados.toLocaleString('es-CL')}</td>
       <td><span class="badge ${c.cumple?'ok':'bad'}">${c.cumple?'OK':'ALERTA'}</span></td>
     </tr>
-  `).join('');
+  `}).join('');
 }
 
 function renderMatriz() {
@@ -1804,7 +1958,7 @@ function renderMatriz() {
   const filasFiltradas = DATA.matriz.filter(m => filtroTrio === 'TODOS' || m.trio === filtroTrio);
 
   const diasHdr = DATA.matriz[0].dias.map(d => {
-    const color = d.es_feriado ? '#34d399' : (d.es_domingo ? '#f87171' : (d.es_sabado ? '#fbbf24' : '#94a3b8'));
+    const color = d.es_feriado ? '#34d399' : (d.es_domingo ? '#f87171' : (d.es_sabado ? '#fb923c' : '#94a3b8'));
     return `<th style="text-align:center;color:${color};min-width:48px;"><div>${d.dia}${d.es_feriado?'★':''}</div><div style="font-size:10px;">${d.dia_sem}</div></th>`;
   }).join('');
 
@@ -1817,9 +1971,9 @@ function renderMatriz() {
         cls = d.estado.toUpperCase().includes('RETORNO') ? 'ret' : 'ruta';
         lbl = d.estado.toUpperCase().includes('RETORNO') ? 'RET' : 'RUTA';
       }
-      return `<td style="text-align:center;padding:4px;"><button class="cell-btn ${cls}" title="${d.fecha_cl}: ${d.estado} ${d.destino}" onclick="abrirModal(${m.chofer_id},'${m.nombre}','${d.fecha}','${d.fecha_cl}','${d.estado}',${d.horas_conduccion},${d.horas_espera},${d.horas_descanso},'${d.ot}','${d.destino}')">${lbl}</button></td>`;
+      return `<td style="text-align:center;padding:4px;"><button class="cell-btn ${cls}" title="${d.fecha_cl}: ${d.estado} ${d.destino}" onclick="abrirModal(${m.chofer_id},'${m.nombre.replace(/'/g,"\\'")}','${d.fecha}','${d.fecha_cl}','${d.estado}',${d.horas_conduccion},${d.horas_espera},${d.horas_descanso},'${d.ot}','${d.destino.replace(/'/g,"\\'")}')">${lbl}</button></td>`;
     }).join('');
-    return `<tr><td class="sticky-col"><strong>${m.trio}</strong></td><td class="sticky-col-2">${m.nombre}</td>${tds}</tr>`;
+    return `<tr><td class="sticky-col"><span class="trio-tag">${m.trio}</span></td><td class="sticky-col-2"><strong>${m.nombre}</strong></td>${tds}</tr>`;
   }).join('');
 
   document.getElementById('matrizWrap').innerHTML = `<table><thead><tr><th class="sticky-col">Trío</th><th class="sticky-col-2">Conductor</th>${diasHdr}</tr></thead><tbody>${rows}</tbody></table>`;
@@ -1871,13 +2025,13 @@ async function guardarModalTurno() {
 function renderFlota() {
   document.getElementById('flotaBody').innerHTML = DATA.conductores.map(c => `
     <tr>
-      <td><strong>${c.trio}</strong></td>
-      <td>${c.nombre}</td>
+      <td><span class="trio-tag">${c.trio}</span></td>
+      <td><input id="nm-${c.id}" value="${c.nombre}" style="width:220px;font-weight:700;"></td>
       <td>${c.tipo_equipo}</td>
       <td><input id="tr-${c.id}" value="${c.tracto}" style="width:110px;"></td>
       <td><input id="rm-${c.id}" value="${c.remolque}" style="width:110px;"></td>
       <td>${c.estado_chofer}</td>
-      <td><button class="btn-primary" onclick="guardarFlota(${c.id})">Guardar</button></td>
+      <td><button class="btn-accent" onclick="guardarFlota(${c.id})">Guardar</button></td>
     </tr>
   `).join('');
 }
@@ -1893,6 +2047,7 @@ async function guardarFlota(id) {
   await fetch('/api/flota/' + id, {
     method: 'POST', headers: {'Content-Type': 'application/json'},
     body: JSON.stringify({
+      nombre_completo: document.getElementById('nm-' + id).value,
       tracto: document.getElementById('tr-' + id).value,
       remolque: document.getElementById('rm-' + id).value
     })
@@ -1916,7 +2071,10 @@ async function buscarReemplazos() {
   const res = await fetch(`/api/reemplazos?fecha=${fecha}`);
   const d = await res.json();
   document.getElementById('reempList').innerHTML = d.candidatos.length
-    ? d.candidatos.slice(0, 8).map(c => `<div style="padding:6px 0;border-bottom:1px solid var(--border);font-size:12.5px;"><strong>${c.nombre} (${c.trio})</strong> — ${c.tracto} • Holgura: +${c.holgura}h</div>`).join('')
+    ? d.candidatos.slice(0, 8).map(c => `<div style="padding:7px 0;border-bottom:1px solid var(--border);font-size:12.5px;display:flex;justify-content:space-between;">
+        <span><span class="trio-tag">${c.trio}</span> <strong>${c.nombre}</strong> (${c.tracto})</span>
+        <span style="color:#34d399;font-weight:700;">+${c.holgura}h disp.</span>
+      </div>`).join('')
     : '<div class="badge bad">Sin choferes libres hoy y mañana. Activar volante.</div>';
 }
 
@@ -1934,13 +2092,13 @@ async function sincronizarDrive() {
       st.innerHTML = `<span style="color:#f87171;">Error: ${d.error}</span>`;
       return;
     }
-    st.innerHTML = `<span style="color:#34d399;">Sincronizado OK (${d.periodo})</span> • Leídos: <b>${d.total_registros_leidos}</b> • Turnos cargados al TMS: <b>${d.turnos_actualizados}</b> • Alertas: <b>${d.alertas_count}</b>`;
+    st.innerHTML = `<span style="color:#34d399;">Sincronizado OK (${d.ultima_actualizacion})</span> • Leídos: <b>${d.total_registros_leidos}</b> • Turnos cargados al TMS: <b>${d.turnos_actualizados}</b> • Alertas: <b>${d.alertas_count}</b>`;
     document.getElementById('driveAlertsBox').innerHTML = d.alertas.length
       ? d.alertas.map(a => `<div class="alerta-item ${a.nivel}"><strong>[${a.categoria}]</strong> ${a.detalle}</div>`).join('')
       : '<div class="badge ok">Sin inconsistencias en las planillas de Drive</div>';
     document.getElementById('driveCrucesBody').innerHTML = d.cruces.length
-      ? d.cruces.map(c => `<tr><td>${c.fecha}</td><td>${c.fuente}</td><td>${c.hoja}</td><td>${c.chofer_tms}</td><td>${c.trio}</td><td>${c.patente}</td><td>${c.ot || '-'}</td><td>${c.estado_tms}</td></tr>`).join('')
-      : '<tr><td colspan="8" style="color:var(--muted);">No se encontraron registros con fecha en este mes.</td></tr>';
+      ? d.cruces.map(c => `<tr><td>${c.fecha}</td><td>${c.fuente}</td><td>${c.hoja}</td><td><strong>${c.chofer_tms}</strong></td><td><span class="trio-tag">${c.trio}</span></td><td>${c.patente}</td><td>${c.ot || '-'}</td><td>${c.destino || '-'}</td><td><span class="badge ruta">${c.estado_tms}</span></td></tr>`).join('')
+      : '<tr><td colspan="9" style="color:var(--muted);">No se encontraron registros con fecha en este mes.</td></tr>';
     await cargarTodo();
   } finally {
     btn.disabled = false;
@@ -1951,7 +2109,7 @@ async function sincronizarDrive() {
 function copiarWhatsapp() {
   const k = DATA.kpis;
   const txt = `*REPORTE FLOTA CMPC — ${DATA.fecha_foco_cl}*\n` +
-    `• En Ruta Hoy: ${k.en_ruta_hoy} | Ausentes: ${k.ausentes_hoy}\n` +
+    `• En Ruta Hoy: ${k.en_ruta_hoy} | Libres: ${k.libres_hoy} | Ausentes: ${k.ausentes_hoy}\n` +
     `• Viajaron Sábado (${DATA.fecha_sabado_cl}): ${k.viajaron_sabado}\n` +
     `• Despachos Mes: ${k.despachos_mes} | Cumplen Art. 25 bis: ${k.cumplen_art25}/${k.total_activos}\n` +
     `• Bono Feriados ($40k/d): $${k.total_bono_feriados.toLocaleString('es-CL')}`;
@@ -1961,6 +2119,11 @@ function copiarWhatsapp() {
 
 document.getElementById('fechaFocoInput').value = '2026-11-30';
 cargarTodo();
+setInterval(() => {
+  if (AUTO_REFRESH && document.getElementById('modalTurno').classList.contains('hidden')) {
+    cargarTodo();
+  }
+}, 60000);
 </script>
 </body>
 </html>
