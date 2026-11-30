@@ -28,7 +28,7 @@ app.config["JSON_AS_ASCII"] = False
 db = SQLAlchemy(app)
 
 # ==============================================================================
-# PARÁMETROS LEGALES Y OPERACIONALES (FASE 1)
+# PARÁMETROS LEGALES Y OPERACIONALES (FASE 1 CONFIRMADA)
 # ==============================================================================
 MAX_CONDUCCION_DIA = 10.0       # Máximo 10,0 h conducción diaria
 MAX_CONDUCCION_MES = 180.0      # Máximo 180,0 h conducción mensual (Art. 25 bis)
@@ -39,10 +39,20 @@ DESCANSO_POR_HORA = 0.4         # 24 minutos por cada hora conducida (24/60 = 0.
 MIN_DOMINGOS_LIBRES = 2         # Mínimo 2 domingos libres al mes
 
 VALOR_VIATICO_DIA = 11000       # $11.000 CLP/día (se descuenta por día de ausencia)
-VALOR_FERIADO_DIA = 40000       # $40.000 CLP/día por operar en el camión en feriado
+VALOR_FERIADO_DIA = 40000       # $40.000 CLP/día basta con estar en el camión ese día
 
 ESTADOS_AUSENCIA = ["Permiso", "Licencia Médica", "Vacaciones", "Taller", "Otro"]
-ESTADOS_EN_CAMION = {"RUTA", "CARGA", "TRANSITO", "DESCARGA", "RETORNO", "TURNO"}
+AUSENCIA_NORMALIZADA = {
+    "PERMISO": "Permiso",
+    "PERMISO POR DUELO": "Permiso",
+    "LICENCIA": "Licencia Médica",
+    "LICENCIA MEDICA": "Licencia Médica",
+    "LICENCIA MÉDICA": "Licencia Médica",
+    "VACACIONES": "Vacaciones",
+    "TALLER": "Taller",
+    "OTRO": "Otro",
+}
+ESTADOS_LIBRES = {"", "LIBRE", "L", "DESCANSO", "DESC", "FERIADO", "OFF", "SIN PROGRAMA"}
 
 FERIADOS_CHILE = {
     # 2026
@@ -82,38 +92,71 @@ FERIADOS_CHILE = {
 }
 
 # ==============================================================================
-# MODELOS POSTGRESQL / SQLALCHEMY
+# MODELOS MAPEADOS AL ESQUEMA REAL DE POSTGRESQL EN PRODUCCIÓN
 # ==============================================================================
 class Chofer(db.Model):
     __tablename__ = "choferes"
     id = db.Column(db.Integer, primary_key=True)
-    trio = db.Column(db.String(16), nullable=False, default="T01")
-    nombre = db.Column(db.String(120), nullable=False, unique=True)
-    rut = db.Column(db.String(24), default="")
-    tracto = db.Column(db.String(24), default="PENDIENTE")
-    remolque = db.Column(db.String(24), default="PENDIENTE")
-    tipo_equipo = db.Column(db.String(24), default="CORTINA")
-    activo = db.Column(db.Boolean, default=True)
+    codigo = db.Column(db.String(32), default="")
+    trio = db.Column(db.String(24), default="T01")
+    nombre_corto = db.Column(db.String(120), nullable=False)
+    nombre_completo = db.Column(db.String(180), default="")
+    tracto = db.Column(db.String(32), default="PENDIENTE")
+    semirremolque = db.Column(db.String(32), default="PENDIENTE")
+    equipo = db.Column(db.String(32), default="CORTINA")
+    tara = db.Column(db.Integer, default=0)
+    telefono = db.Column(db.String(32), default="")
+    estado = db.Column(db.String(32), default="Activo")
+    observaciones = db.Column(db.Text, default="")
+
+    @property
+    def es_activo(self):
+        return (self.estado or "").strip().lower() == "activo"
 
 
-class TurnoDiario(db.Model):
-    __tablename__ = "turnos_diarios"
+class ProgramacionDiaria(db.Model):
+    __tablename__ = "programacion_diaria"
     id = db.Column(db.Integer, primary_key=True)
+    fecha = db.Column(db.Date, nullable=False)
     chofer_id = db.Column(db.Integer, db.ForeignKey("choferes.id"), nullable=False)
-    fecha = db.Column(db.String(10), nullable=False)  # YYYY-MM-DD
-    estado = db.Column(db.String(32), nullable=False, default="LIBRE")
+    estado_turno = db.Column(db.String(40), default="LIBRE")
+    tipo_retorno = db.Column(db.String(60), default="")
+    hora_presentacion = db.Column(db.String(32), default="")
+    destino = db.Column(db.String(120), default="")
+    # Columnas agregadas de forma no destructiva para Fase 1
     ot = db.Column(db.String(40), default="")
-    destino = db.Column(db.String(80), default="")
-    retorno = db.Column(db.String(80), default="")
-    horas_conduccion = db.Column(db.Float, default=0.0)
-    horas_espera = db.Column(db.Float, default=0.0)
-    horas_descanso = db.Column(db.Float, default=0.0)
-    max_tramo_continuo = db.Column(db.Float, default=0.0)
+    horas_conduccion = db.Column(db.Float, nullable=True)
+    horas_espera = db.Column(db.Float, nullable=True)
+    horas_descanso = db.Column(db.Float, nullable=True)
+    max_tramo_continuo = db.Column(db.Float, nullable=True)
     observacion = db.Column(db.String(255), default="")
 
-    __table_args__ = (
-        db.UniqueConstraint("chofer_id", "fecha", name="uq_chofer_fecha"),
-    )
+
+class ParametrosLegales(db.Model):
+    __tablename__ = "parametros_legales"
+    id = db.Column(db.Integer, primary_key=True)
+    meta_diaria = db.Column(db.Integer, default=15)
+    hrs_carga = db.Column(db.Float, default=2.0)
+    hrs_ida = db.Column(db.Float, default=5.0)
+    hrs_descarga = db.Column(db.Float, default=2.0)
+    hrs_vuelta = db.Column(db.Float, default=5.0)
+    tope_ordinaria = db.Column(db.Float, default=180.0)
+    tope_espera = db.Column(db.Float, default=88.0)
+    min_domingos = db.Column(db.Integer, default=2)
+    feriado_navidad = db.Column(db.Boolean, default=False)
+    google_sheets_csv_url = db.Column(db.Text, default="")
+
+
+class BitacoraContingencia(db.Model):
+    __tablename__ = "bitacora_contingencia"
+    id = db.Column(db.Integer, primary_key=True)
+    fecha = db.Column(db.Date, nullable=False)
+    tipo = db.Column(db.String(64), default="Reemplazo")
+    chofer_afectado = db.Column(db.String(120), default="")
+    unidad = db.Column(db.String(64), default="")
+    solucion = db.Column(db.Text, default="")
+    estado = db.Column(db.String(32), default="Abierto")
+    observaciones = db.Column(db.Text, default="")
 
 
 class FeriadoManual(db.Model):
@@ -124,146 +167,114 @@ class FeriadoManual(db.Model):
     activo = db.Column(db.Boolean, default=True)
 
 
-class Contingencia(db.Model):
-    __tablename__ = "contingencias"
-    id = db.Column(db.Integer, primary_key=True)
-    fecha = db.Column(db.String(10), nullable=False)
-    chofer_titular = db.Column(db.String(120), nullable=False)
-    chofer_reemplazo = db.Column(db.String(120), nullable=False)
-    motivo = db.Column(db.String(80), default="Permiso")
-    detalle = db.Column(db.String(255), default="")
-    creado_en = db.Column(db.DateTime, default=datetime.utcnow)
-
-
 # ==============================================================================
-# MIGRACIÓN SEGURA Y SEMILLA INICIAL (39 CHOFERES, SIN DUPLICADOS)
+# INICIALIZACIÓN Y MIGRACIÓN NO DESTRUCTIVA
 # ==============================================================================
-SEED_CHOFERES = [
-    ("T01", "J. BENAVIDES", "15.755.602-9", "PJJV19", "PWYK95", "CORTINA", True),
-    ("T01", "C. BRAVO", "14.494.536-0", "KPXJ81", "PWYK96", "CORTINA", True),
-    ("T01", "A. VALDES", "15.149.876-0", "LCSR26", "TWVB71", "CORTINA", True),
-    ("T02", "J. LAGOS", "11.374.301-8", "JWRP13", "PXGV10", "CORTINA", True),
-    ("T02", "E. MORALES", "17.147.466-3", "SRPP18", "PXDB71", "CORTINA", True),
-    ("T02", "D. ROMERO", "19.010.011-1", "PJJT52", "PWYV75", "CORTINA", True),
-    ("T03", "V. BAHAMONDES", "13.205.715-K", "KPXJ80", "HXGC27", "RAMPLA", True),
-    ("T03", "R. LUNA", "07.916.230-2", "LGYS77", "HGKX82", "RAMPLA", True),
-    ("T03", "V. ORELLANA", "16.294.066-K", "JWRP14", "HXDJ45", "RAMPLA", True),
-    ("T04", "M. RODRIGUEZ", "17.653.833-3", "PENDIENTE", "PENDIENTE", "CORTINA", True),
-    ("T04", "M. ARAVENA", "10.542.435-3", "GYYB14", "KDJV15", "RAMPLA", True),
-    ("T04", "A. JAQUE", "19.575.427-6", "WBGF70", "PXFJ25", "CORTINA", True),
-    ("T05", "P. GAJARDO", "18.343.248-6", "KSRD39", "PXGV13", "CORTINA", True),
-    ("T05", "C. QUIROZ", "18.576.334-K", "HTSR59", "HXDJ43", "RAMPLA", True),
-    ("T05", "C. ROTTIER", "14.499.277-6", "PCFZ19", "PXCZ90", "CORTINA", True),
-    ("T06", "M. GONZALEZ", "08.805.041-K", "VGDB89", "PWVS47", "CORTINA", True),
-    ("T06", "R. GONZALEZ", "13.575.947-3", "HYKZ33", "PWYV74", "CORTINA", True),
-    ("T06", "J. ZAPATA", "19.009.982-2", "JCHP56", "KDJZ25", "CORTINA", True),
-    ("T07", "M. CACERES", "14.054.366-7", "TFYH65", "PXPD33", "CORTINA", True),
-    ("T07", "L. SAEZ", "15.149.904-K", "LDYS60", "PXPD39", "CORTINA", True),
-    ("T07", "R. RECABAL", "16.541.712-7", "SRPP19", "PXDB43", "CORTINA", True),
-    ("T08", "N. LARA", "16.793.122-7", "KPHC62", "PXDB23", "CORTINA", True),
-    ("T08", "G. NORAMBUENA", "17.498.304-6", "SYHW99", "PXCZ89", "CORTINA", True),
-    ("T08", "L. VERGARA", "08.791.636-7", "LKBP98", "KDJV14", "RAMPLA", True),
-    ("T09", "I. SEPULVEDA", "18.360.423-6", "JWRP15", "HXDJ41", "RAMPLA", True),
-    ("T09", "D. JELVEZ", "17.901.365-7", "HTSR60", "HXDJ42", "RAMPLA", True),
-    ("T09", "R. FAUNDEZ", "17.146.676-8", "RSLX81", "TWVB74", "CORTINA", True),
-    ("T10", "V. CID", "18.895.006-K", "HTSR61", "HGKX81", "RAMPLA", True),
-    ("T10", "L. BECERRA", "18.746.574-5", "PCFZ20", "KDJH44", "RAMPLA", True),
-    ("T10", "J. CARDENAS", "17.003.572-0", "LDYS59", "TWVB16", "RAMPLA", True),
-    ("T11", "A. SALAZAR", "15.150.888-K", "KPHC63", "PXDB44", "CORTINA", True),
-    ("T11", "M. PAZ", "17.146.744-6", "KSRD40", "PXFJ26", "CORTINA", True),
-    ("T11", "M. RETAMAL", "14.479.854-6", "SVZH62", "PWVS48", "CORTINA", True),
-    # 6 Volantes / Reserva (39 registros totales)
-    ("VOL", "J. LARA", "09.825.912-0", "LKBP95", "KDJH43", "RAMPLA", False),
-    ("VOL", "L. CARTER", "07.853.979-8", "JCHP57", "JWPG33", "RAMPLA", False),
-    ("VOL", "R. YAÑEZ", "15.151.176-7", "LCSR27", "HXGC26", "RAMPLA", False),
-    ("VOL", "C. GONZALEZ", "09.161.708-0", "WBGC99", "PXRZ97", "CORTINA", False),
-    ("VOL", "I. GONZALEZ", "15.561.018-2", "WBGF80", "PXRZ93", "CORTINA", False),
-    ("VOL", "D. HIGUERAS", "21.248.805-4", "PENDIENTE", "PENDIENTE", "CORTINA", False),
-]
-
-
 def init_db():
-    db.create_all()
-    alter_stmts = [
-        "ALTER TABLE turnos_diarios ADD COLUMN IF NOT EXISTS horas_conduccion FLOAT DEFAULT 0.0",
-        "ALTER TABLE turnos_diarios ADD COLUMN IF NOT EXISTS horas_espera FLOAT DEFAULT 0.0",
-        "ALTER TABLE turnos_diarios ADD COLUMN IF NOT EXISTS horas_descanso FLOAT DEFAULT 0.0",
-        "ALTER TABLE turnos_diarios ADD COLUMN IF NOT EXISTS max_tramo_continuo FLOAT DEFAULT 0.0",
-        "ALTER TABLE turnos_diarios ADD COLUMN IF NOT EXISTS ot VARCHAR(40) DEFAULT ''",
-        "ALTER TABLE turnos_diarios ADD COLUMN IF NOT EXISTS destino VARCHAR(80) DEFAULT ''",
-        "ALTER TABLE turnos_diarios ADD COLUMN IF NOT EXISTS retorno VARCHAR(80) DEFAULT ''",
-        "ALTER TABLE turnos_diarios ADD COLUMN IF NOT EXISTS observacion VARCHAR(255) DEFAULT ''",
-    ]
-    for stmt in alter_stmts:
-        try:
-            db.session.execute(text(stmt))
-            db.session.commit()
-        except Exception:
-            db.session.rollback()
+    try:
+        db.create_all()
+    except Exception:
+        db.session.rollback()
+    is_pg = "postgresql" in app.config["SQLALCHEMY_DATABASE_URI"]
+    if is_pg:
+        alter_stmts = [
+            "ALTER TABLE programacion_diaria ADD COLUMN IF NOT EXISTS ot VARCHAR(40) DEFAULT ''",
+            "ALTER TABLE programacion_diaria ADD COLUMN IF NOT EXISTS horas_conduccion DOUBLE PRECISION",
+            "ALTER TABLE programacion_diaria ADD COLUMN IF NOT EXISTS horas_espera DOUBLE PRECISION",
+            "ALTER TABLE programacion_diaria ADD COLUMN IF NOT EXISTS horas_descanso DOUBLE PRECISION",
+            "ALTER TABLE programacion_diaria ADD COLUMN IF NOT EXISTS max_tramo_continuo DOUBLE PRECISION",
+            "ALTER TABLE programacion_diaria ADD COLUMN IF NOT EXISTS observacion VARCHAR(255) DEFAULT ''",
+        ]
+        for stmt in alter_stmts:
+            try:
+                db.session.execute(text(stmt))
+                db.session.commit()
+            except Exception:
+                db.session.rollback()
 
-    if Chofer.query.count() == 0:
-        for trio, nombre, rut, tracto, remolque, tipo, activo in SEED_CHOFERES:
-            db.session.add(Chofer(
-                trio=trio,
-                nombre=nombre,
-                rut=rut,
-                tracto=tracto,
-                remolque=remolque,
-                tipo_equipo=tipo,
-                activo=activo,
-            ))
+    param = ParametrosLegales.query.first()
+    if not param:
+        param = ParametrosLegales(
+            meta_diaria=15,
+            hrs_carga=2.0,
+            hrs_ida=5.0,
+            hrs_descarga=2.0,
+            hrs_vuelta=5.0,
+            tope_ordinaria=MAX_CONDUCCION_MES,
+            tope_espera=MAX_ESPERA_MES,
+            min_domingos=MIN_DOMINGOS_LIBRES,
+            feriado_navidad=False,
+        )
+        db.session.add(param)
         db.session.commit()
-        generar_malla_base(2026, 12)
-
-
-def generar_malla_base(year: int, month: int):
-    """Genera programación base de 11 tríos (15 camiones/día Lun-Sáb) si el mes está vacío."""
-    prefijo = f"{year}-{month:02d}-"
-    if TurnoDiario.query.filter(TurnoDiario.fecha.like(f"{prefijo}%")).count() > 0:
-        return
-
-    choferes = Chofer.query.filter_by(activo=True).order_by(Chofer.trio, Chofer.id).all()
-    num_dias = calendar.monthrange(year, month)[1]
-
-    for idx, ch in enumerate(choferes):
-        trio_num = int(ch.trio.replace("T", "")) if ch.trio.startswith("T") else 1
-        pos_en_trio = idx % 3
-        for d in range(1, num_dias + 1):
-            dt = date(year, month, d)
-            fecha_str = dt.isoformat()
-            if dt.weekday() == 6:
-                semana = (d - 1) // 7
-                trabaja = (semana % 3 == pos_en_trio) and (trio_num <= 5)
-            else:
-                trabaja = ((d + trio_num + pos_en_trio) % 3 != 0)
-
-            if trabaja:
-                db.session.add(TurnoDiario(
-                    chofer_id=ch.id,
-                    fecha=fecha_str,
-                    estado="RUTA",
-                    destino="SAN ANTONIO DYC",
-                    horas_conduccion=9.5,
-                    horas_espera=4.0,
-                    horas_descanso=4.0,
-                    max_tramo_continuo=4.8,
-                ))
-            else:
-                db.session.add(TurnoDiario(
-                    chofer_id=ch.id,
-                    fecha=fecha_str,
-                    estado="LIBRE",
-                    horas_conduccion=0.0,
-                    horas_espera=0.0,
-                    horas_descanso=0.0,
-                    max_tramo_continuo=0.0,
-                ))
-    db.session.commit()
 
 
 # ==============================================================================
-# MOTOR DE EVALUACIÓN ART. 25 BIS, PERMISOS, VIÁTICOS Y FERIADOS
+# UTILIDADES DE CLASIFICACIÓN Y CÁLCULO ART. 25 BIS
 # ==============================================================================
+def normalizar_ausencia(estado_raw: str):
+    if not estado_raw:
+        return None
+    clave = estado_raw.strip().upper()
+    if clave in AUSENCIA_NORMALIZADA:
+        return AUSENCIA_NORMALIZADA[clave]
+    for k, v in AUSENCIA_NORMALIZADA.items():
+        if k in clave:
+            return v
+    return None
+
+
+def obtener_horas_turno(prog: ProgramacionDiaria, param: ParametrosLegales):
+    """
+    Devuelve (en_camion, ausencia_cat, h_cond, h_esp, h_desc, max_cont).
+    Usa valores explícitos si el coordinador/GPS los ingresó; si vienen NULL de la malla
+    original, infiere horas base compatibles con tope 10 h/día y 2 h descanso cada 5 h.
+    """
+    est_raw = (prog.estado_turno or "LIBRE").strip()
+    est_up = est_raw.upper()
+
+    ausencia_cat = normalizar_ausencia(est_raw)
+    if ausencia_cat:
+        hc = float(prog.horas_conduccion or 0.0)
+        he = float(prog.horas_espera or 0.0)
+        hd = float(prog.horas_descanso or 0.0)
+        mc = float(prog.max_tramo_continuo or hc)
+        return (hc > 0, ausencia_cat, hc, he, hd, mc)
+
+    if est_up in ESTADOS_LIBRES:
+        return (False, None, 0.0, 0.0, 0.0, 0.0)
+
+    if prog.horas_conduccion is not None:
+        hc = float(prog.horas_conduccion)
+        he = float(prog.horas_espera or 0.0)
+        hd = float(prog.horas_descanso if prog.horas_descanso is not None else round(hc * DESCANSO_POR_HORA, 2))
+        mc = float(prog.max_tramo_continuo if prog.max_tramo_continuo is not None else min(hc, 5.0))
+        return (True, None, hc, he, hd, mc)
+
+    hrs_ida = max(float(param.hrs_ida or 5.0), 5.0)
+    hrs_vuelta = max(float(param.hrs_vuelta or 5.0), 5.0)
+    hrs_carga = float(param.hrs_carga or 2.0)
+    hrs_descarga = float(param.hrs_descarga or 2.0)
+
+    if any(tok in est_up for tok in ("CARGA", "IDA", "SALIDA")):
+        hc = min(hrs_ida, MAX_CONDUCCION_DIA)
+        he = hrs_carga
+        hd = round(hc * DESCANSO_POR_HORA, 2)
+        mc = min(hc, 5.0)
+    elif any(tok in est_up for tok in ("RETORNO", "VUELTA", "DESCARGA")):
+        hc = min(hrs_vuelta, MAX_CONDUCCION_DIA)
+        he = hrs_descarga
+        hd = round(hc * DESCANSO_POR_HORA, 2)
+        mc = min(hc, 5.0)
+    else:
+        hc = min(hrs_ida + hrs_vuelta, MAX_CONDUCCION_DIA)
+        he = hrs_carga + hrs_descarga
+        hd = round(hc * DESCANSO_POR_HORA, 2)
+        mc = min(hc / 2.0, 5.0)
+
+    return (True, None, round(hc, 2), round(he, 2), round(hd, 2), round(mc, 2))
+
+
 def obtener_feriados_activos(year: int, month: int):
     prefijo = f"{year}-{month:02d}-"
     feriados = {f: desc for f, desc in FERIADOS_CHILE.items() if f.startswith(prefijo)}
@@ -276,7 +287,7 @@ def obtener_feriados_activos(year: int, month: int):
     return feriados
 
 
-def evaluar_conductor_mes(chofer: Chofer, year: int, month: int, turnos_map: dict, feriados_mes: dict):
+def evaluar_conductor_mes(chofer: Chofer, year: int, month: int, prog_map: dict, feriados_mes: dict, param: ParametrosLegales):
     num_dias = calendar.monthrange(year, month)[1]
     domingos_mes = {
         date(year, month, d).isoformat()
@@ -295,55 +306,53 @@ def evaluar_conductor_mes(chofer: Chofer, year: int, month: int, turnos_map: dic
     domingos_trabajados = set()
     alertas = []
 
-    if chofer.activo and (chofer.tracto == "PENDIENTE" or chofer.remolque == "PENDIENTE"):
+    tracto_val = (chofer.tracto or "PENDIENTE").strip().upper()
+    semi_val = (chofer.semirremolque or "PENDIENTE").strip().upper()
+    if chofer.es_activo and (tracto_val in ("", "PENDIENTE", "SIN ASIGNAR") or semi_val in ("", "PENDIENTE", "SIN ASIGNAR")):
         alertas.append({
             "nivel": "MEDIA",
             "tipo": "PATENTE_PENDIENTE",
-            "conductor": chofer.nombre,
+            "conductor": chofer.nombre_corto,
             "trio": chofer.trio,
             "fecha": f"{year}-{month:02d}",
-            "detalle": f"Patente pendiente: {chofer.nombre} ({chofer.trio}) — completar en Flota & Patentes."
+            "detalle": f"Patente pendiente: {chofer.nombre_corto} ({chofer.trio}) — completar en Flota & Patentes."
         })
 
     for d in range(1, num_dias + 1):
-        fecha_str = date(year, month, d).isoformat()
-        t = turnos_map.get(fecha_str)
-        if not t:
+        f_str = date(year, month, d).isoformat()
+        p = prog_map.get(f_str)
+        if not p:
             continue
 
-        estado = (t.estado or "LIBRE").strip()
-        h_cond = float(t.horas_conduccion or 0.0)
-        h_esp = float(t.horas_espera or 0.0)
-        h_desc = float(t.horas_descanso or 0.0)
-        max_cont = float(t.max_tramo_continuo or h_cond)
+        en_camion, ausencia_cat, h_cond, h_esp, h_desc, max_cont = obtener_horas_turno(p, param)
 
-        en_camion = (estado.upper() in ESTADOS_EN_CAMION) or (h_cond > 0)
-
-        if estado in ESTADOS_AUSENCIA:
+        if ausencia_cat:
             dias_ausencia += 1
-            desglose_ausencias[estado] += 1
+            desglose_ausencias[ausencia_cat] += 1
             if en_camion:
                 alertas.append({
                     "nivel": "ALTA",
                     "tipo": "AUSENCIA_CON_HORAS",
-                    "conductor": chofer.nombre,
+                    "conductor": chofer.nombre_corto,
                     "trio": chofer.trio,
-                    "fecha": fecha_str,
-                    "detalle": f"{chofer.nombre} ({chofer.trio}) tiene '{estado}' el {fecha_str} pero registra horas en camión."
+                    "fecha": f_str,
+                    "detalle": f"{chofer.nombre_corto} ({chofer.trio}) tiene '{ausencia_cat}' el {f_str} pero registra horas en camión."
                 })
             continue
 
         if en_camion:
             dias_trabajados += 1
-            vueltas += 1
+            est_up = (p.estado_turno or "").upper()
+            if "RETORNO" not in est_up and "VUELTA" not in est_up:
+                vueltas += 1
             total_conduccion += h_cond
             total_espera += h_esp
             total_descanso += h_desc
 
-            if fecha_str in domingos_mes:
-                domingos_trabajados.add(fecha_str)
+            if f_str in domingos_mes:
+                domingos_trabajados.add(f_str)
 
-            if fecha_str in feriados_mes:
+            if f_str in feriados_mes:
                 dias_feriados_trabajados += 1
 
             # Regla 1: Máximo 10,0 h conducción diaria
@@ -351,10 +360,10 @@ def evaluar_conductor_mes(chofer: Chofer, year: int, month: int, turnos_map: dic
                 alertas.append({
                     "nivel": "CRITICA",
                     "tipo": "EXCESO_DIARIO_10H",
-                    "conductor": chofer.nombre,
+                    "conductor": chofer.nombre_corto,
                     "trio": chofer.trio,
-                    "fecha": fecha_str,
-                    "detalle": f"{chofer.nombre} ({chofer.trio}) condujo {h_cond:.1f} h el {fecha_str} (tope diario 10,0 h)."
+                    "fecha": f_str,
+                    "detalle": f"{chofer.nombre_corto} ({chofer.trio}) condujo {h_cond:.1f} h el {f_str} (tope diario 10,0 h)."
                 })
 
             # Regla 3: Descanso 2 h cada 5 h continuas o 24 min por hora manejada
@@ -363,32 +372,32 @@ def evaluar_conductor_mes(chofer: Chofer, year: int, month: int, turnos_map: dic
                 alertas.append({
                     "nivel": "ALTA",
                     "tipo": "DESCANSO_5H_INSUFICIENTE",
-                    "conductor": chofer.nombre,
+                    "conductor": chofer.nombre_corto,
                     "trio": chofer.trio,
-                    "fecha": fecha_str,
-                    "detalle": f"{chofer.nombre} ({chofer.trio}) condujo {max_cont:.1f} h continuas el {fecha_str} con {h_desc:.1f} h de descanso (mín. 2,0 h cada 5 h)."
+                    "fecha": f_str,
+                    "detalle": f"{chofer.nombre_corto} ({chofer.trio}) condujo {max_cont:.1f} h continuas el {f_str} con {h_desc:.1f} h de descanso (mín. 2,0 h cada 5 h)."
                 })
-            elif h_cond > 0 and h_desc < descanso_req:
+            elif h_cond > 0 and (h_desc + 0.05) < descanso_req:
                 alertas.append({
                     "nivel": "MEDIA",
                     "tipo": "DESCANSO_24MIN_INSUFICIENTE",
-                    "conductor": chofer.nombre,
+                    "conductor": chofer.nombre_corto,
                     "trio": chofer.trio,
-                    "fecha": fecha_str,
-                    "detalle": f"{chofer.nombre} ({chofer.trio}) registra {h_desc:.1f} h de descanso el {fecha_str}; requiere {descanso_req:.1f} h (24 min/h)."
+                    "fecha": f_str,
+                    "detalle": f"{chofer.nombre_corto} ({chofer.trio}) registra {h_desc:.1f} h de descanso el {f_str}; requiere {descanso_req:.1f} h (24 min/h)."
                 })
 
     domingos_libres = len(domingos_mes - domingos_trabajados)
 
-    # Regla 1: Tope mensual 180,0 h conducción
+    # Regla 1: Tope mensual 180,0 h conducción (sin incluir espera)
     if round(total_conduccion, 2) > MAX_CONDUCCION_MES:
         alertas.append({
             "nivel": "CRITICA",
             "tipo": "EXCESO_MENSUAL_180H",
-            "conductor": chofer.nombre,
+            "conductor": chofer.nombre_corto,
             "trio": chofer.trio,
             "fecha": f"{year}-{month:02d}",
-            "detalle": f"Art. 25 bis: {chofer.nombre} ({chofer.trio}) — Conducción {total_conduccion:.1f} h (tope 180,0 h) | Dom. libres: {domingos_libres}."
+            "detalle": f"Art. 25 bis: {chofer.nombre_corto} ({chofer.trio}) — Manejo {total_conduccion:.1f} h (tope 180,0 h) | Dom. libres: {domingos_libres}."
         })
 
     # Regla 2: Tope mensual 88,0 h espera (separado de las 180 h)
@@ -396,21 +405,21 @@ def evaluar_conductor_mes(chofer: Chofer, year: int, month: int, turnos_map: dic
         alertas.append({
             "nivel": "ALTA",
             "tipo": "EXCESO_ESPERA_88H",
-            "conductor": chofer.nombre,
+            "conductor": chofer.nombre_corto,
             "trio": chofer.trio,
             "fecha": f"{year}-{month:02d}",
-            "detalle": f"Espera Art. 25 bis: {chofer.nombre} ({chofer.trio}) — Espera {total_espera:.1f} h (tope 88,0 h)."
+            "detalle": f"Espera Art. 25 bis: {chofer.nombre_corto} ({chofer.trio}) — Espera {total_espera:.1f} h (tope 88,0 h)."
         })
 
     # Regla legal: Mínimo 2 domingos libres
-    if chofer.activo and domingos_libres < MIN_DOMINGOS_LIBRES:
+    if chofer.es_activo and domingos_libres < MIN_DOMINGOS_LIBRES:
         alertas.append({
             "nivel": "CRITICA",
             "tipo": "DOMINGOS_INSUFICIENTES",
-            "conductor": chofer.nombre,
+            "conductor": chofer.nombre_corto,
             "trio": chofer.trio,
             "fecha": f"{year}-{month:02d}",
-            "detalle": f"Descanso dominical: {chofer.nombre} ({chofer.trio}) tiene {domingos_libres} dom. libre(s) (mínimo 2)."
+            "detalle": f"Descanso dominical: {chofer.nombre_corto} ({chofer.trio}) tiene {domingos_libres} dom. libre(s) (mínimo 2)."
         })
 
     # Regla 4 y 5: Viáticos ($11.000/día descontado en ausencias) y Feriados ($40.000/día)
@@ -422,13 +431,16 @@ def evaluar_conductor_mes(chofer: Chofer, year: int, month: int, turnos_map: dic
 
     return {
         "id": chofer.id,
+        "codigo": chofer.codigo,
         "trio": chofer.trio,
-        "nombre": chofer.nombre,
-        "rut": chofer.rut,
-        "tracto": chofer.tracto,
-        "remolque": chofer.remolque,
-        "tipo_equipo": chofer.tipo_equipo,
-        "activo": chofer.activo,
+        "nombre": chofer.nombre_corto,
+        "nombre_completo": chofer.nombre_completo,
+        "tracto": tracto_val or "PENDIENTE",
+        "remolque": semi_val or "PENDIENTE",
+        "tipo_equipo": chofer.equipo or "CORTINA",
+        "telefono": chofer.telefono or "",
+        "estado_chofer": chofer.estado or "Activo",
+        "activo": chofer.es_activo,
         "vueltas": vueltas,
         "horas_conduccion": round(total_conduccion, 1),
         "saldo_conduccion": round(MAX_CONDUCCION_MES - total_conduccion, 1),
@@ -458,6 +470,7 @@ def health():
         "status": "ok",
         "database": "postgresql" if "postgresql" in app.config["SQLALCHEMY_DATABASE_URI"] else "sqlite",
         "choferes_registrados": Chofer.query.count(),
+        "turnos_programados": ProgramacionDiaria.query.count(),
         "reglas": {
             "max_conduccion_dia": MAX_CONDUCCION_DIA,
             "max_conduccion_mes": MAX_CONDUCCION_MES,
@@ -473,24 +486,35 @@ def health():
 def api_dashboard():
     year = int(request.args.get("year", 2026))
     month = int(request.args.get("month", 12))
-    generar_malla_base(year, month)
+    num_dias = calendar.monthrange(year, month)[1]
+    f_ini = date(year, month, 1)
+    f_fin = date(year, month, num_dias)
 
-    prefijo = f"{year}-{month:02d}-"
-    choferes = Chofer.query.order_by(Chofer.activo.desc(), Chofer.trio, Chofer.id).all()
-    turnos = TurnoDiario.query.filter(TurnoDiario.fecha.like(f"{prefijo}%")).all()
+    param = ParametrosLegales.query.first() or ParametrosLegales()
+    choferes = Chofer.query.order_by(Chofer.trio, Chofer.id).all()
+    choferes.sort(key=lambda c: (not c.es_activo, c.trio or "ZZZ", c.id))
+
+    progs = ProgramacionDiaria.query.filter(
+        ProgramacionDiaria.fecha >= f_ini,
+        ProgramacionDiaria.fecha <= f_fin
+    ).all()
+
     feriados_mes = obtener_feriados_activos(year, month)
 
-    turnos_por_chofer = {}
+    prog_por_chofer = {}
     despachos_mes = 0
-    for t in turnos:
-        turnos_por_chofer.setdefault(t.chofer_id, {})[t.fecha] = t
-        if (t.estado or "").upper() in ESTADOS_EN_CAMION:
+    for p in progs:
+        f_str = p.fecha.isoformat()
+        prog_por_chofer.setdefault(p.chofer_id, {})[f_str] = p
+        en_camion, ausencia_cat, *_ = obtener_horas_turno(p, param)
+        est_up = (p.estado_turno or "").upper()
+        if en_camion and not ausencia_cat and "RETORNO" not in est_up and "VUELTA" not in est_up:
             despachos_mes += 1
 
     resultados = []
     todas_alertas = []
     for ch in choferes:
-        ev = evaluar_conductor_mes(ch, year, month, turnos_por_chofer.get(ch.id, {}), feriados_mes)
+        ev = evaluar_conductor_mes(ch, year, month, prog_por_chofer.get(ch.id, {}), feriados_mes, param)
         resultados.append(ev)
         todas_alertas.extend(ev["alertas"])
 
@@ -499,39 +523,65 @@ def api_dashboard():
     max_cond = max((r["horas_conduccion"] for r in activos), default=0.0)
     max_esp = max((r["horas_espera"] for r in activos), default=0.0)
     min_dom = min((r["domingos_libres"] for r in activos), default=0)
-    patentes_pend = sum(1 for r in activos if r["tracto"] == "PENDIENTE" or r["remolque"] == "PENDIENTE")
+    patentes_pend = sum(
+        1 for r in activos
+        if r["tracto"] in ("", "PENDIENTE", "SIN ASIGNAR") or r["remolque"] in ("", "PENDIENTE", "SIN ASIGNAR")
+    )
     total_bono_feriados = sum(r["bono_feriados"] for r in resultados)
     total_viaticos_desc = sum(r["viatico_descontado"] for r in resultados)
 
-    num_dias = calendar.monthrange(year, month)[1]
     matriz = []
     for ch in choferes:
-        tmap = turnos_por_chofer.get(ch.id, {})
+        pmap = prog_por_chofer.get(ch.id, {})
         dias = []
         for d in range(1, num_dias + 1):
-            f_str = date(year, month, d).isoformat()
-            t = tmap.get(f_str)
+            dt = date(year, month, d)
+            f_str = dt.isoformat()
+            p = pmap.get(f_str)
+            if p:
+                en_cam, aus, hc, he, hd, mc = obtener_horas_turno(p, param)
+                est_lbl = aus if aus else (p.estado_turno or "LIBRE")
+            else:
+                en_cam, aus, hc, he, hd, mc = (False, None, 0.0, 0.0, 0.0, 0.0)
+                est_lbl = "LIBRE"
+
             dias.append({
                 "fecha": f_str,
                 "dia": d,
-                "es_domingo": date(year, month, d).weekday() == 6,
+                "es_domingo": dt.weekday() == 6,
                 "es_feriado": f_str in feriados_mes,
-                "estado": t.estado if t else "LIBRE",
-                "horas_conduccion": t.horas_conduccion if t else 0.0,
-                "horas_espera": t.horas_espera if t else 0.0,
-                "horas_descanso": t.horas_descanso if t else 0.0,
-                "max_tramo_continuo": t.max_tramo_continuo if t else 0.0,
-                "destino": t.destino if t else "",
-                "retorno": t.retorno if t else "",
-                "ot": t.ot if t else "",
+                "estado": est_lbl,
+                "en_camion": en_cam,
+                "es_ausencia": bool(aus),
+                "horas_conduccion": hc,
+                "horas_espera": he,
+                "horas_descanso": hd,
+                "max_tramo_continuo": mc,
+                "destino": p.destino if p else "",
+                "tipo_retorno": p.tipo_retorno if p else "",
+                "ot": p.ot if p else "",
             })
         matriz.append({
             "chofer_id": ch.id,
             "trio": ch.trio,
-            "nombre": ch.nombre,
-            "activo": ch.activo,
+            "nombre": ch.nombre_corto,
+            "activo": ch.es_activo,
             "dias": dias,
         })
+
+    contingencias = [
+        {
+            "id": b.id,
+            "fecha": b.fecha.isoformat() if b.fecha else "",
+            "tipo": b.tipo,
+            "chofer_afectado": b.chofer_afectado,
+            "unidad": b.unidad,
+            "solucion": b.solucion,
+            "estado": b.estado,
+            "observaciones": b.observaciones,
+        }
+        for b in BitacoraContingencia.query.order_by(BitacoraContingencia.fecha.desc(), BitacoraContingencia.id.desc()).limit(50).all()
+    ]
 
     return jsonify({
         "year": year,
@@ -553,6 +603,7 @@ def api_dashboard():
         "alertas": todas_alertas,
         "conductores": resultados,
         "matriz": matriz,
+        "contingencias": contingencias,
     })
 
 
@@ -560,32 +611,35 @@ def api_dashboard():
 def actualizar_turno():
     data = request.get_json(force=True)
     chofer_id = int(data["chofer_id"])
-    fecha = data["fecha"]
-    estado = data.get("estado", "LIBRE").strip()
+    f_dt = date.fromisoformat(data["fecha"])
+    estado = (data.get("estado") or "LIBRE").strip()
 
-    t = TurnoDiario.query.filter_by(chofer_id=chofer_id, fecha=fecha).first()
-    if not t:
-        t = TurnoDiario(chofer_id=chofer_id, fecha=fecha)
-        db.session.add(t)
+    p = ProgramacionDiaria.query.filter_by(chofer_id=chofer_id, fecha=f_dt).first()
+    if not p:
+        p = ProgramacionDiaria(chofer_id=chofer_id, fecha=f_dt)
+        db.session.add(p)
 
-    t.estado = estado
-    if estado in ESTADOS_AUSENCIA or estado.upper() == "LIBRE":
-        t.horas_conduccion = float(data.get("horas_conduccion", 0.0))
-        t.horas_espera = float(data.get("horas_espera", 0.0))
-        t.horas_descanso = float(data.get("horas_descanso", 0.0))
-        t.max_tramo_continuo = float(data.get("max_tramo_continuo", 0.0))
+    p.estado_turno = estado
+    aus = normalizar_ausencia(estado)
+    if aus or estado.upper() in ESTADOS_LIBRES:
+        p.horas_conduccion = float(data.get("horas_conduccion", 0.0))
+        p.horas_espera = float(data.get("horas_espera", 0.0))
+        p.horas_descanso = float(data.get("horas_descanso", 0.0))
+        p.max_tramo_continuo = float(data.get("max_tramo_continuo", 0.0))
     else:
-        t.horas_conduccion = float(data.get("horas_conduccion", 9.5))
-        t.horas_espera = float(data.get("horas_espera", 4.0))
-        t.horas_descanso = float(data.get("horas_descanso", 4.0))
-        t.max_tramo_continuo = float(data.get("max_tramo_continuo", 4.8))
+        p.horas_conduccion = float(data.get("horas_conduccion", 10.0))
+        p.horas_espera = float(data.get("horas_espera", 4.0))
+        p.horas_descanso = float(data.get("horas_descanso", 4.0))
+        p.max_tramo_continuo = float(data.get("max_tramo_continuo", 5.0))
 
     if "destino" in data:
-        t.destino = data["destino"]
-    if "retorno" in data:
-        t.retorno = data["retorno"]
+        p.destino = data["destino"]
+    if "tipo_retorno" in data:
+        p.tipo_retorno = data["tipo_retorno"]
     if "ot" in data:
-        t.ot = data["ot"]
+        p.ot = data["ot"]
+    if "observacion" in data:
+        p.observacion = data["observacion"]
 
     db.session.commit()
     return jsonify({"status": "ok"})
@@ -595,7 +649,7 @@ def actualizar_turno():
 def agregar_feriado():
     data = request.get_json(force=True)
     fecha = data["fecha"].strip()
-    desc = data.get("descripcion", "Feriado Manual").strip()
+    desc = data.get("descripcion", "Feriado Operacional").strip()
     fm = FeriadoManual.query.filter_by(fecha=fecha).first()
     if not fm:
         fm = FeriadoManual(fecha=fecha, descripcion=desc, activo=True)
@@ -614,48 +668,74 @@ def actualizar_flota(chofer_id):
     if "tracto" in data:
         ch.tracto = data["tracto"].strip().upper() or "PENDIENTE"
     if "remolque" in data:
-        ch.remolque = data["remolque"].strip().upper() or "PENDIENTE"
+        ch.semirremolque = data["remolque"].strip().upper() or "PENDIENTE"
     if "tipo_equipo" in data:
-        ch.tipo_equipo = data["tipo_equipo"].strip().upper()
+        ch.equipo = data["tipo_equipo"].strip().upper()
+    if "estado" in data:
+        ch.estado = data["estado"].strip()
     db.session.commit()
     return jsonify({"status": "ok"})
 
 
+@app.route("/api/contingencia", methods=["POST"])
+def registrar_contingencia():
+    data = request.get_json(force=True)
+    b = BitacoraContingencia(
+        fecha=date.fromisoformat(data["fecha"]),
+        tipo=data.get("tipo", "Permiso / Reemplazo"),
+        chofer_afectado=data.get("chofer_afectado", ""),
+        unidad=data.get("unidad", ""),
+        solucion=data.get("solucion", ""),
+        estado=data.get("estado", "Resuelto"),
+        observaciones=data.get("observaciones", ""),
+    )
+    db.session.add(b)
+    db.session.commit()
+    return jsonify({"status": "ok", "id": b.id})
+
+
 @app.route("/api/reemplazos")
 def recomendar_reemplazos():
-    fecha = request.args.get("fecha", "2026-12-01")
-    dt = date.fromisoformat(fecha)
-    dt_next = date.fromordinal(dt.toordinal() + 1).isoformat()
-    year, month = dt.year, dt.month
-    prefijo = f"{year}-{month:02d}-"
+    fecha_str = request.args.get("fecha", "2026-12-01")
+    dt = date.fromisoformat(fecha_str)
+    dt_next = date.fromordinal(dt.toordinal() + 1)
+    num_dias = calendar.monthrange(dt.year, dt.month)[1]
+    f_ini = date(dt.year, dt.month, 1)
+    f_fin = date(dt.year, dt.month, num_dias)
 
+    param = ParametrosLegales.query.first() or ParametrosLegales()
     choferes = Chofer.query.all()
-    turnos_mes = TurnoDiario.query.filter(TurnoDiario.fecha.like(f"{prefijo}%")).all()
-    t_por_ch = {}
-    for t in turnos_mes:
-        t_por_ch.setdefault(t.chofer_id, {})[t.fecha] = t
+    progs = ProgramacionDiaria.query.filter(
+        ProgramacionDiaria.fecha >= f_ini,
+        ProgramacionDiaria.fecha <= f_fin
+    ).all()
+
+    p_por_ch = {}
+    for p in progs:
+        p_por_ch.setdefault(p.chofer_id, {})[p.fecha] = p
 
     candidatos = []
     for ch in choferes:
-        tmap = t_por_ch.get(ch.id, {})
-        t_hoy = tmap.get(fecha)
-        t_man = tmap.get(dt_next)
-        est_hoy = t_hoy.estado if t_hoy else "LIBRE"
-        est_man = t_man.estado if t_man else "LIBRE"
-        if est_hoy == "LIBRE" and est_man == "LIBRE":
-            h_mes = sum(float(x.horas_conduccion or 0.0) for x in tmap.values())
-            if h_mes + 9.5 <= MAX_CONDUCCION_MES:
+        pmap = p_por_ch.get(ch.id, {})
+        p_hoy = pmap.get(dt)
+        p_man = pmap.get(dt_next)
+        est_hoy = (p_hoy.estado_turno if p_hoy else "LIBRE").strip().upper()
+        est_man = (p_man.estado_turno if p_man else "LIBRE").strip().upper()
+
+        if est_hoy in ESTADOS_LIBRES and est_man in ESTADOS_LIBRES:
+            h_mes = sum(obtener_horas_turno(x, param)[2] for x in pmap.values())
+            if h_mes + 10.0 <= MAX_CONDUCCION_MES:
                 candidatos.append({
                     "chofer_id": ch.id,
                     "trio": ch.trio,
-                    "nombre": ch.nombre,
-                    "tracto": ch.tracto,
+                    "nombre": ch.nombre_corto,
+                    "tracto": ch.tracto or "PENDIENTE",
                     "horas_acumuladas": round(h_mes, 1),
                     "holgura": round(MAX_CONDUCCION_MES - h_mes, 1),
                 })
 
-    candidatos.sort(key=lambda x: (x["trio"] != "VOL", x["horas_acumuladas"]))
-    return jsonify({"fecha": fecha, "candidatos": candidatos})
+    candidatos.sort(key=lambda x: (x["trio"] not in ("VOL", "RES", "RESERVA"), x["horas_acumuladas"]))
+    return jsonify({"fecha": fecha_str, "candidatos": candidatos})
 
 
 @app.route("/")
@@ -716,7 +796,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       <div class="logo">TMS</div>
       <div>
         <div style="font-size:18px;font-weight:700;">Control Flota & Art. 25 bis (Chile)</div>
-        <div style="font-size:12px;color:var(--muted);">11 Tríos • 33 Activos (39 Total) • Tope 10h/día • 180h Manejo • 88h Espera • PostgreSQL</div>
+        <div style="font-size:12px;color:var(--muted);">11 Tríos • Tope 10h/día (2h desc/5h) • 180h Manejo • 88h Espera • PostgreSQL</div>
       </div>
     </div>
     <div class="controls">
@@ -736,7 +816,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     <button class="tab" onclick="verTab('matriz', this)">Matriz 11 Tríos & Permisos</button>
     <button class="tab" onclick="verTab('art25', this)">Control Art. 25 bis & Viáticos</button>
     <button class="tab" onclick="verTab('flota', this)">Flota & Patentes</button>
-    <button class="tab" onclick="verTab('integraciones', this)">Drive Excel & GPS DS Solution</button>
+    <button class="tab" onclick="verTab('contingencia', this)">Contingencias & Drive/GPS</button>
   </div>
 
   <div class="kpis" id="kpiContainer"></div>
@@ -758,7 +838,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
   </div>
 
   <div id="tab-matriz" class="panel hidden">
-    <h3 style="margin-top:0;">Programación Diaria, Permisos y Feriados (Clic en celda para editar estado/horas)</h3>
+    <h3 style="margin-top:0;">Programación Diaria, Permisos y Feriados (Clic en cualquier celda para editar estado/horas)</h3>
     <div id="matrizWrap"></div>
   </div>
 
@@ -779,17 +859,17 @@ HTML_TEMPLATE = """<!DOCTYPE html>
   <div id="tab-flota" class="panel hidden">
     <h3 style="margin-top:0;">Asignación de Tractos y Semirremolques</h3>
     <table>
-      <thead><tr><th>Trío</th><th>Conductor</th><th>Tipo</th><th>Tracto</th><th>Remolque</th><th>Acción</th></tr></thead>
+      <thead><tr><th>Trío</th><th>Conductor</th><th>Tipo</th><th>Tracto</th><th>Remolque</th><th>Estado</th><th>Acción</th></tr></thead>
       <tbody id="flotaBody"></tbody>
     </table>
   </div>
 
-  <div id="tab-integraciones" class="panel hidden">
-    <h3 style="margin-top:0;">Sincronización Google Drive (JSON) & Planilla GPS DS Solution</h3>
-    <p style="font-size:13px;color:var(--muted);">
-      • <b>Fase 2 (Google Drive JSON):</b> Lectura automática de <code>COORDINACION_CMCP.xlsx</code> y <code>CMPC</code> cruzando por Chofer + Patente + Fecha.<br>
-      • <b>Fase 3 (DS Solution):</b> Importador de planilla de equipos GPS para tiempos reales de conducción, pausas 2h/5h y retornos.
-    </p>
+  <div id="tab-contingencia" class="panel hidden">
+    <h3 style="margin-top:0;">Bitácora de Contingencias & Próximas Integraciones (Drive JSON + GPS DS Solution)</h3>
+    <table>
+      <thead><tr><th>Fecha</th><th>Tipo</th><th>Chofer Afectado</th><th>Unidad</th><th>Solución</th><th>Estado</th></tr></thead>
+      <tbody id="contBody"></tbody>
+    </table>
   </div>
 
 <script>
@@ -798,7 +878,7 @@ let DATA = null;
 function verTab(id, btn) {
   document.querySelectorAll('.tab').forEach(b => b.classList.remove('active'));
   btn.classList.add('active');
-  ['panel','matriz','art25','flota','integraciones'].forEach(t => {
+  ['panel','matriz','art25','flota','contingencia'].forEach(t => {
     document.getElementById('tab-' + t).classList.toggle('hidden', t !== id);
   });
 }
@@ -812,6 +892,7 @@ async function cargarTodo() {
   renderArt25();
   renderMatriz();
   renderFlota();
+  renderContingencias();
   buscarReemplazos();
 }
 
@@ -864,11 +945,11 @@ function renderMatriz() {
   ).join('');
   const rows = DATA.matriz.map(m => {
     const tds = m.dias.map(d => {
-      let cls = 'warn';
+      let cls = '';
       let lbl = d.estado.slice(0,4).toUpperCase();
-      if (d.estado === 'RUTA') { cls = 'ok'; lbl = `${d.horas_conduccion}h`; }
-      else if (d.estado === 'LIBRE') { cls = ''; lbl = 'LIB'; }
-      else { cls = 'bad'; }
+      if (d.es_ausencia) { cls = 'bad'; }
+      else if (d.en_camion) { cls = 'ok'; lbl = `${d.estado.slice(0,3).toUpperCase()} ${d.horas_conduccion}h`; }
+      else { lbl = 'LIB'; }
       return `<td style="text-align:center;"><button class="cell-btn ${cls}" onclick="editarCelda(${m.chofer_id},'${d.fecha}','${d.estado}',${d.horas_conduccion},${d.horas_espera},${d.horas_descanso})">${lbl}</button></td>`;
     }).join('');
     return `<tr><td><strong>${m.trio}</strong></td><td>${m.nombre}</td>${tds}</tr>`;
@@ -877,20 +958,21 @@ function renderMatriz() {
 }
 
 async function editarCelda(choferId, fecha, estActual, hCond, hEsp, hDesc) {
-  const nuevoEstado = prompt(`Estado para ${fecha}:\nOpciones: RUTA, LIBRE, Permiso, Licencia Médica, Vacaciones, Taller, Otro`, estActual);
+  const nuevoEstado = prompt(`Estado para ${fecha}:\nOpciones: CARGA, RETORNO, RUTA, LIBRE, Permiso, Licencia Médica, Vacaciones, Taller, Otro`, estActual);
   if (nuevoEstado === null) return;
+  const estTrim = nuevoEstado.trim();
   let hc = 0, he = 0, hd = 0, mc = 0;
-  if (!['LIBRE', 'Permiso', 'Licencia Médica', 'Vacaciones', 'Taller', 'Otro'].includes(nuevoEstado.trim())) {
-    hc = parseFloat(prompt("Horas conducción (máx 10.0):", hCond || 9.5) || "9.5");
+  if (!['LIBRE', 'Permiso', 'Licencia Médica', 'Vacaciones', 'Taller', 'Otro'].includes(estTrim)) {
+    hc = parseFloat(prompt("Horas conducción (máx 10.0):", hCond || 10.0) || "10.0");
     he = parseFloat(prompt("Horas espera:", hEsp || 4.0) || "4.0");
     hd = parseFloat(prompt("Horas descanso (mín 2h cada 5h / 24min/h):", hDesc || 4.0) || "4.0");
-    mc = parseFloat(prompt("Tramo continuo máximo sin descanso (h):", Math.min(hc, 5.0)) || "4.8");
+    mc = parseFloat(prompt("Tramo continuo máximo sin descanso (h):", Math.min(hc, 5.0)) || "5.0");
   }
   await fetch('/api/turno', {
     method: 'POST',
     headers: {'Content-Type': 'application/json'},
     body: JSON.stringify({
-      chofer_id: choferId, fecha, estado: nuevoEstado.trim(),
+      chofer_id: choferId, fecha, estado: estTrim,
       horas_conduccion: hc, horas_espera: he, horas_descanso: hd, max_tramo_continuo: mc
     })
   });
@@ -905,9 +987,17 @@ function renderFlota() {
       <td>${c.tipo_equipo}</td>
       <td><input id="tr-${c.id}" value="${c.tracto}" style="width:110px;"></td>
       <td><input id="rm-${c.id}" value="${c.remolque}" style="width:110px;"></td>
+      <td>${c.estado_chofer}</td>
       <td><button class="btn-primary" onclick="guardarFlota(${c.id})">Guardar</button></td>
     </tr>
   `).join('');
+}
+
+function renderContingencias() {
+  const rows = DATA.contingencias.length ? DATA.contingencias.map(b => `
+    <tr><td>${b.fecha}</td><td>${b.tipo}</td><td>${b.chofer_afectado}</td><td>${b.unidad}</td><td>${b.solucion}</td><td>${b.estado}</td></tr>
+  `).join('') : '<tr><td colspan="6" style="color:var(--muted);">Sin registros de contingencia aún.</td></tr>';
+  document.getElementById('contBody').innerHTML = rows;
 }
 
 async function guardarFlota(id) {
