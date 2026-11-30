@@ -140,16 +140,19 @@ def parsear_fecha_iso(val, default_year: int = 2026):
     if not val:
         return ""
     txt = str(val).strip()
-    m = re.search(r"(\d{4})-(\d{2})-(\d{2})", txt)
-    if m:
-        return f"{m.group(1)}-{m.group(2)}-{m.group(3)}"
-    m = re.search(r"\b(\d{1,2})/(\d{1,2})/(\d{2,4})\b", txt)
+    # 1) Formato explícito DD-MM-YYYY o DD/MM/YYYY (ej. 30-11-2026 o 01/12/2026)
+    m = re.search(r"\b(\d{1,2})[-/](\d{1,2})[-/](\d{2,4})\b", txt)
     if m:
         d, mo, y = int(m.group(1)), int(m.group(2)), int(m.group(3))
         if y < 100:
             y += 2000
-        return f"{y:04d}-{mo:02d}-{d:02d}"
-    # Detectar fechas tipo 'LUNES 13 JULIO', '13-07', '01 DIC', 'DICIEMBRE 2026' o '2026-12'
+        if 1 <= mo <= 12 and 1 <= d <= 31:
+            return f"{y:04d}-{mo:02d}-{d:02d}"
+    # 2) Formato ISO YYYY-MM-DD
+    m = re.search(r"\b(\d{4})-(\d{2})-(\d{2})\b", txt)
+    if m:
+        return f"{m.group(1)}-{m.group(2)}-{m.group(3)}"
+    # 3) Detectar fechas tipo 'LUNES 13 JULIO', '01 DIC', 'DICIEMBRE 2026'
     txt_norm = normalizar_texto(txt)
     m_mes_dia = re.search(r"\b(\d{1,2})\s+(?:DE\s+)?([A-Z]{3,10})(?:\s+(\d{4}))?\b", txt_norm)
     if m_mes_dia:
@@ -168,9 +171,20 @@ def parsear_fecha_iso(val, default_year: int = 2026):
     return ""
 
 
+def formatear_fecha_cl(fecha_iso: str) -> str:
+    """Convierte YYYY-MM-DD a DD-MM-YYYY para visualización y alertas."""
+    if not fecha_iso:
+        return ""
+    m = re.fullmatch(r"(\d{4})-(\d{2})-(\d{2})", str(fecha_iso).strip())
+    if m:
+        return f"{m.group(3)}-{m.group(2)}-{m.group(1)}"
+    return str(fecha_iso)
+
+
 def extraer_fecha_hoja(titulo_hoja: str, year: int, month: int):
     """
-    Extrae una fecha YYYY-MM-DD desde el nombre de la hoja si contiene día/mes o mes/año.
+    Extrae una fecha YYYY-MM-DD desde el nombre de la hoja (soporta DD-MM-YYYY, DD/MM/YYYY,
+    DD-MM, día/mes o mes/año).
     """
     if not titulo_hoja:
         return ""
@@ -178,6 +192,12 @@ def extraer_fecha_hoja(titulo_hoja: str, year: int, month: int):
     if f_directa:
         return f_directa
     t_norm = normalizar_texto(titulo_hoja)
+    # Formato DD-MM o DD/MM sin año en el nombre de la hoja (ej. '01-12' o '30-11')
+    m_dm = re.search(r"\b(\d{1,2})[-/](\d{1,2})\b", t_norm)
+    if m_dm:
+        d, mo = int(m_dm.group(1)), int(m_dm.group(2))
+        if 1 <= mo <= 12 and 1 <= d <= 31:
+            return f"{year:04d}-{mo:02d}-{d:02d}"
     m_ym = re.search(r"\b(20\d{2})[-_/](\d{1,2})\b", t_norm)
     if m_ym:
         y, mo = int(m_ym.group(1)), int(m_ym.group(2))
@@ -307,6 +327,14 @@ def parsear_coordinacion_cmcp(xlsx_bytes: bytes, year: int, month: int):
                     f_celda = parsear_fecha_iso(row[col_map["fecha"]], default_year=year)
 
                 fecha_iso = f_celda or fecha_bloque or fecha_hoja
+                # Si la hoja trae solo un día como "LUNES 30" o "SABADO 15 FERIADO", inferir YYYY-MM-DD del mes solicitado
+                if not fecha_iso and ws.title:
+                    m_dia_sol = re.search(r"\b(\d{1,2})\b", normalizar_texto(ws.title))
+                    if m_dia_sol:
+                        d_num = int(m_dia_sol.group(1))
+                        max_d = calendar.monthrange(year, month)[1]
+                        if 1 <= d_num <= max_d:
+                            fecha_iso = f"{year:04d}-{month:02d}-{d_num:02d}"
                 if fecha_iso and not fecha_iso.startswith(prefijo):
                     continue
 
@@ -403,6 +431,13 @@ def parsear_cmpc_retornos(xlsx_bytes: bytes, year: int, month: int):
                                     break
                         if not f_detectada:
                             f_detectada = fecha_bloque or fecha_hoja
+                        if not f_detectada and ws.title:
+                            m_dia_sol = re.search(r"\b(\d{1,2})\b", normalizar_texto(ws.title))
+                            if m_dia_sol:
+                                d_num = int(m_dia_sol.group(1))
+                                max_d = calendar.monthrange(year, month)[1]
+                                if 1 <= d_num <= max_d:
+                                    f_detectada = f"{year:04d}-{month:02d}-{d_num:02d}"
 
                         if f_detectada and not f_detectada.startswith(prefijo):
                             continue
@@ -551,6 +586,7 @@ def auditar_y_cruzar_drive(choferes_db, progs_db, year: int, month: int):
 
     for rec in recs_unicos:
         fecha_iso = rec["fecha"]
+        fecha_cl = formatear_fecha_cl(fecha_iso)
         pat = rec["patente"]
         c_norm = rec["conductor_norm"]
 
@@ -564,11 +600,11 @@ def auditar_y_cruzar_drive(choferes_db, progs_db, year: int, month: int):
                 add_alerta({
                     "nivel": "CRITICA",
                     "tipo": "CRUCE_CHOFER_PATENTE",
-                    "fecha": fecha_iso or "SIN_FECHA",
+                    "fecha": fecha_cl or "SIN_FECHA",
                     "fuente": rec["fuente"],
                     "ot": rec["ot"],
                     "detalle": (
-                        f"[{rec['fuente']} - {fecha_iso or rec['hoja']}] Chofer '{rec['conductor_raw']}' "
+                        f"[{rec['fuente']} - {fecha_cl or 'SIN_FECHA'} ({rec['hoja']})] Chofer '{rec['conductor_raw']}' "
                         f"tiene asignado {ch_by_name.tracto} en TMS, pero figura con patente {pat} ({ch_by_pat.nombre_corto})."
                     )
                 })
@@ -576,10 +612,10 @@ def auditar_y_cruzar_drive(choferes_db, progs_db, year: int, month: int):
             add_alerta({
                 "nivel": "ALTA",
                 "tipo": "PATENTE_NO_ENCONTRADA",
-                "fecha": fecha_iso or "SIN_FECHA",
+                "fecha": fecha_cl or "SIN_FECHA",
                 "fuente": rec["fuente"],
                 "ot": rec["ot"],
-                "detalle": f"[{rec['fuente']} - {fecha_iso or rec['hoja']}] Patente '{pat}' no registrada en maestra de choferes ({rec['conductor_raw']})."
+                "detalle": f"[{rec['fuente']} - {fecha_cl or 'SIN_FECHA'} ({rec['hoja']})] Patente '{pat}' no registrada en maestra de choferes ({rec['conductor_raw']})."
             })
 
         # 2) Detectar OT duplicada o cancelada
@@ -590,10 +626,10 @@ def auditar_y_cruzar_drive(choferes_db, progs_db, year: int, month: int):
                 add_alerta({
                     "nivel": "ALTA",
                     "tipo": "OT_CANCELADA",
-                    "fecha": fecha_iso or "SIN_FECHA",
+                    "fecha": fecha_cl or "SIN_FECHA",
                     "fuente": rec["fuente"],
                     "ot": ot_val,
-                    "detalle": f"[{rec['fuente']} - {fecha_iso or rec['hoja']}] OT marcada como cancelada/anulada: {ot_val} ({rec['conductor_raw']})."
+                    "detalle": f"[{rec['fuente']} - {fecha_cl or 'SIN_FECHA'} ({rec['hoja']})] OT marcada como cancelada/anulada: {ot_val} ({rec['conductor_raw']})."
                 })
             clave_ot = (ot_val, fecha_iso)
             firma_actual = (c_norm, pat)
@@ -601,10 +637,10 @@ def auditar_y_cruzar_drive(choferes_db, progs_db, year: int, month: int):
                 add_alerta({
                     "nivel": "CRITICA",
                     "tipo": "OT_DUPLICADA",
-                    "fecha": fecha_iso or "SIN_FECHA",
+                    "fecha": fecha_cl or "SIN_FECHA",
                     "fuente": rec["fuente"],
                     "ot": ot_val,
-                    "detalle": f"[{rec['fuente']} - {fecha_iso or rec['hoja']}] OT {ot_val} asignada a distintos datos ({rec['conductor_raw']} / {pat})."
+                    "detalle": f"[{rec['fuente']} - {fecha_cl or 'SIN_FECHA'} ({rec['hoja']})] OT {ot_val} asignada a distintos datos ({rec['conductor_raw']} / {pat})."
                 })
             else:
                 ots_por_fecha[clave_ot] = firma_actual
@@ -620,11 +656,11 @@ def auditar_y_cruzar_drive(choferes_db, progs_db, year: int, month: int):
                 add_alerta({
                     "nivel": "CRITICA",
                     "tipo": "TRABAJO_EN_AUSENCIA",
-                    "fecha": fecha_iso or "SIN_FECHA",
+                    "fecha": fecha_cl or "SIN_FECHA",
                     "fuente": rec["fuente"],
                     "ot": ot_val,
                     "detalle": (
-                        f"[{rec['fuente']} - {fecha_iso or rec['hoja']}] {ch_resuelto.nombre_corto} figura en '{prog_db.estado_turno}' "
+                        f"[{rec['fuente']} - {fecha_cl or 'SIN_FECHA'} ({rec['hoja']})] {ch_resuelto.nombre_corto} figura en '{prog_db.estado_turno}' "
                         f"en el TMS pero registra movimiento ({rec['tipo_mov']}) con patente {pat or ch_resuelto.tracto}."
                     )
                 })
@@ -633,14 +669,14 @@ def auditar_y_cruzar_drive(choferes_db, progs_db, year: int, month: int):
                 add_alerta({
                     "nivel": "CRITICA",
                     "tipo": "HORAS_INCONSISTENTES_10H",
-                    "fecha": fecha_iso or "SIN_FECHA",
+                    "fecha": fecha_cl or "SIN_FECHA",
                     "fuente": rec["fuente"],
                     "ot": ot_val,
-                    "detalle": f"[{rec['fuente']} - {fecha_iso or rec['hoja']}] {ch_resuelto.nombre_corto} registra {hc_db:.1f} h en TMS (excede tope diario 10,0 h)."
+                    "detalle": f"[{rec['fuente']} - {fecha_cl or 'SIN_FECHA'} ({rec['hoja']})] {ch_resuelto.nombre_corto} registra {hc_db:.1f} h en TMS (excede tope diario 10,0 h)."
                 })
 
             cruces_validados.append({
-                "fecha": fecha_iso or rec["hoja"],
+                "fecha": fecha_cl or "SIN_FECHA",
                 "fuente": rec["fuente"],
                 "chofer_tms": ch_resuelto.nombre_corto,
                 "trio": ch_resuelto.trio,
