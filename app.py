@@ -250,61 +250,101 @@ def parsear_coordinacion_cmcp(xlsx_bytes: bytes, year: int, month: int):
     return registros
 
 
+def _es_mes_objetivo_o_reciente(texto: str, year: int, month: int) -> bool:
+    if not texto:
+        return True
+    iso = parsear_fecha_iso(texto)
+    if iso:
+        return iso.startswith(f"{year}-{month:02d}-")
+    return True
+
+
 def parsear_cmpc_retornos(xlsx_bytes: bytes, year: int, month: int):
     """
-    Lee el archivo CMPC en modo streaming (read_only=True) manteniendo solo las últimas
-    filas en memoria para evitar OOM/SIGKILL.
+    Lee el archivo CMPC (~9.3 MB / decenas de hojas) en modo streaming seguro:
+    - Limita cantidad de filas inspeccionadas por hoja para evitar WORKER TIMEOUT en Gunicorn.
+    - Evita llamadas pesadas a normalizar_texto en celdas vacías o largas.
     """
+    import time
     from collections import deque
+
+    t0 = time.monotonic()
+    max_segundos = 22.0
+    max_filas_por_hoja = 1200
+
     wb = openpyxl.load_workbook(io.BytesIO(xlsx_bytes), read_only=True, data_only=True)
     registros = []
     prefijo = f"{year}-{month:02d}-"
+    patente_re = re.compile(r"\b([A-Z]{2,4}\s*-?\s*\d{2,4})\b")
+    chofer_re = re.compile(r"^[A-ZÁÉÍÓÚÑ]\.[A-ZÁÉÍÓÚÑa-z]+")
 
     try:
         for ws in wb.worksheets:
-            ventana = deque(maxlen=7)
+            if time.monotonic() - t0 > max_segundos:
+                break
+
+            ventana = deque(maxlen=6)
+            filas_vistas = 0
+            fecha_hoja_o_bloque = ""
+
             for row in ws.iter_rows(values_only=True):
-                ventana.append(row)
+                filas_vistas += 1
+                if filas_vistas > max_filas_por_hoja:
+                    break
+                if (filas_vistas & 127) == 0 and (time.monotonic() - t0 > max_segundos):
+                    break
+
                 if not row:
                     continue
-                for val in row:
-                    if val is None:
-                        continue
+
+                # Filtrar filas completamente vacías rápidamente
+                no_vacios = [v for v in row if v is not None and str(v).strip() != ""]
+                if not no_vacios:
+                    continue
+
+                ventana.append(no_vacios[:12])
+
+                for val in no_vacios[:12]:
                     txt = str(val).strip()
-                    if not txt or len(txt) < 3:
+                    if len(txt) < 3 or len(txt) > 120:
                         continue
-                    txt_norm = normalizar_texto(txt)
-                    es_retorno = ("RETORNO" in txt_norm) or ("RET." in txt_norm)
-                    es_chofer_compacto = bool(re.match(r"^[A-ZÁÉÍÓÚÑ]\.[A-ZÁÉÍÓÚÑa-z]+", txt))
+
+                    f_celda = parsear_fecha_iso(txt)
+                    if f_celda:
+                        fecha_hoja_o_bloque = f_celda
+
+                    txt_up = txt.upper()
+                    es_retorno = ("RETORNO" in txt_up) or ("RET." in txt_up)
+                    es_chofer_compacto = bool(chofer_re.match(txt))
+
                     if es_retorno or es_chofer_compacto:
-                        f_detectada = ""
-                        for prev_row in reversed(ventana):
-                            if not prev_row:
-                                continue
-                            for c_val in prev_row:
-                                f_tmp = parsear_fecha_iso(c_val)
-                                if f_tmp:
-                                    f_detectada = f_tmp
+                        f_detectada = fecha_hoja_o_bloque
+                        if not f_detectada:
+                            for prev_vals in reversed(ventana):
+                                for c_val in prev_vals:
+                                    f_tmp = parsear_fecha_iso(c_val)
+                                    if f_tmp:
+                                        f_detectada = f_tmp
+                                        break
+                                if f_detectada:
                                     break
-                            if f_detectada:
-                                break
+
                         if f_detectada and not f_detectada.startswith(prefijo):
                             continue
 
                         patente_cercana = ""
-                        for c_val in row:
-                            if c_val:
-                                m_pat = re.search(r"\b([A-Z]{2,4}\s*-?\s*\d{2,4})\b", normalizar_texto(str(c_val)))
-                                if m_pat:
-                                    patente_cercana = normalizar_patente(m_pat.group(1))
-                                    break
+                        for c_val in no_vacios[:12]:
+                            m_pat = patente_re.search(str(c_val).upper())
+                            if m_pat:
+                                patente_cercana = normalizar_patente(m_pat.group(1))
+                                break
 
                         registros.append({
                             "fuente": "CMPC",
                             "hoja": ws.title,
                             "fecha": f_detectada or f"{year}-{month:02d}-01",
                             "conductor_raw": txt,
-                            "conductor_norm": txt_norm,
+                            "conductor_norm": normalizar_texto(txt),
                             "rut_norm": "",
                             "patente": patente_cercana,
                             "remolque": "",
@@ -314,7 +354,10 @@ def parsear_cmpc_retornos(xlsx_bytes: bytes, year: int, month: int):
                         })
                         break
     finally:
-        wb.close()
+        try:
+            wb.close()
+        except Exception:
+            pass
 
     return registros
 
