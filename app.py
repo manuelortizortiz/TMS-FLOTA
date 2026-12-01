@@ -332,17 +332,39 @@ def formatear_hora_celda(val) -> str:
         return val.strftime("%H:%M")
     if hasattr(val, "strftime") and not isinstance(val, date):
         return val.strftime("%H:%M")
+    if isinstance(val, (int, float)):
+        # Serial numérico de hora en Excel (fracción del día entre 0 y 1)
+        if 0 < float(val) < 1.0:
+            total_min = int(round(float(val) * 24 * 60))
+            hh = (total_min // 60) % 24
+            mm = total_min % 60
+            return f"{hh:02d}:{mm:02d}"
+        return ""
     txt = str(val).strip()
-    if not txt or txt.upper() in ("NONE", "NAN"):
+    if not txt or txt.upper() in ("NONE", "NAN", "-"):
         return ""
     m_hm = re.search(r"(\d{1,2}:\d{2})", txt)
     if m_hm:
-        # Si incluye día de semana tipo 'MARTES 00:56', conservarlo limpio
         m_dia = re.search(r"(LUNES|MARTES|MIERCOLES|MIÉRCOLES|JUEVES|VIERNES|SABADO|SÁBADO|DOMINGO)", txt.upper())
         if m_dia:
             return f"{_title_case_es(m_dia.group(1))} {m_hm.group(1)}"
         return m_hm.group(1)
+    m_am = re.search(r"\b(\d{1,2})\s*(AM|PM|HRS|H)\b", txt.upper())
+    if m_am:
+        return f"{int(m_am.group(1)):02d}:00"
     return txt[:38]
+
+
+def extraer_hora_texto(texto: str) -> str:
+    if not texto:
+        return ""
+    m = re.search(r"\b(\d{1,2}:\d{2})\b", str(texto))
+    if m:
+        return m.group(1)
+    m2 = re.search(r"\b(\d{1,2})\s*(?:AM|PM|HRS)\b", str(texto).upper())
+    if m2:
+        return f"{int(m2.group(1)):02d}:00"
+    return ""
 
 
 def init_db():
@@ -471,7 +493,7 @@ def parsear_fecha_iso(val, default_year: int = 2026):
     if not val:
         return ""
     txt = str(val).strip()
-    m = re.search(r"\b(\d{1,2})[-/](\d{1,2})[-/](\d{2,4})\b", txt)
+    m = re.search(r"\b(\d{1,2})[-/.](\d{1,2})[-/.](\d{2,4})\b", txt)
     if m:
         d, mo, y = int(m.group(1)), int(m.group(2)), int(m.group(3))
         if y < 100:
@@ -506,7 +528,7 @@ def extraer_fecha_hoja(titulo_hoja: str, year: int, month: int):
     if f_directa:
         return f_directa
     t_norm = normalizar_texto(titulo_hoja)
-    m_dm = re.search(r"\b(\d{1,2})[-/](\d{1,2})\b", t_norm)
+    m_dm = re.search(r"\b(\d{1,2})[-/.](\d{1,2})\b", t_norm)
     if m_dm:
         d, mo = int(m_dm.group(1)), int(m_dm.group(2))
         if 1 <= mo <= 12 and 1 <= d <= 31:
@@ -556,43 +578,79 @@ def _descargar_xlsx_bytes(service, file_meta: dict) -> bytes:
 
 
 def _resolver_chofer_exacto(c_norm: str, choferes_db):
+    """
+    Resuelve choferes en formatos 'M.Rodriguez', 'M. RODRIGUEZ', 'C.Rottier',
+    'Mario Andres Rodriguez Lefipan', 'J. ZAPATA', etc., preservando iniciales de 1 letra
+    y evitando colisiones entre homónimos (ej. múltiples González).
+    """
     if not c_norm:
         return None
-    tokens_busqueda = [t for t in re.split(r"[\s.\-/]+", c_norm) if len(t) > 1]
-    if not tokens_busqueda:
+    c_limpio = re.sub(r"\(.*?\)", " ", c_norm).strip()
+    partes_raw = [t for t in re.split(r"[\s.\-/]+", c_limpio) if t]
+    if not partes_raw:
         return None
+
+    palabras_busq = [t for t in partes_raw if len(t) > 1]
+    if not palabras_busq:
+        return None
+    inicial_busq = partes_raw[0][0]
+
+    # Variantes ortográficas frecuentes de apellidos (ej. GONZALES vs GONZALEZ, JELVES vs JELVEZ)
+    def norm_ap(s):
+        return s.replace("Z", "S")
+
+    palabras_busq_s = {norm_ap(p) for p in palabras_busq}
 
     mejor = None
     mejor_score = 0
+
     for ch in choferes_db:
         n_db = normalizar_texto(ch.nombre_corto)
         nc_db = normalizar_texto(ch.nombre_completo)
         if not n_db and not nc_db:
             continue
-        if c_norm == n_db or (nc_db and c_norm == nc_db):
+        if c_limpio == n_db or (nc_db and c_limpio == nc_db):
             return ch
 
-        toks_db = [t for t in re.split(r"[\s.]+", n_db) if len(t) > 1]
-        if not toks_db:
-            continue
-        apellido_db = toks_db[-1]
-        inicial_db = toks_db[0][0] if toks_db[0] else ""
-        if apellido_db not in tokens_busqueda:
+        partes_corto = [t for t in re.split(r"[\s.\-/]+", n_db) if t]
+        partes_comp = [t for t in re.split(r"[\s.\-/]+", nc_db) if t] if nc_db else []
+
+        palabras_corto = [t for t in partes_corto if len(t) > 1]
+        palabras_comp = [t for t in partes_comp if len(t) > 1]
+
+        inicial_db = partes_corto[0][0] if partes_corto else (partes_comp[0][0] if partes_comp else "")
+        inicial_comp = partes_comp[0][0] if partes_comp else inicial_db
+
+        # Apellido principal de nombre_corto (última palabra) y apellidos de nombre_completo
+        ap_corto = norm_ap(palabras_corto[-1]) if palabras_corto else ""
+        aps_comp = {norm_ap(p) for p in palabras_comp[1:]} if len(palabras_comp) >= 2 else set()
+
+        match_ap_corto = bool(ap_corto and ap_corto in palabras_busq_s)
+        match_ap_comp = bool(aps_comp and (aps_comp & palabras_busq_s))
+
+        if not match_ap_corto and not match_ap_comp:
             continue
 
-        inicial_planilla = tokens_busqueda[0][0] if tokens_busqueda[0] else ""
-        coincide_nombre = (
-            (inicial_db and inicial_planilla and inicial_db == inicial_planilla)
-            or any(t.startswith(inicial_db) and len(t) > 2 for t in tokens_busqueda if inicial_db)
-            or any(len(t) > 2 and t in c_norm for t in toks_db[:-1])
+        coincide_inicial = (
+            (inicial_db and inicial_busq == inicial_db)
+            or (inicial_comp and inicial_busq == inicial_comp)
+            or any(p.startswith(inicial_db) and len(p) > 2 for p in palabras_busq if inicial_db)
         )
-        if len(toks_db) >= 2 and not coincide_nombre:
+
+        # Si el apellido es muy común (ej. GONZALEZ), exigir coincidencia de inicial o segundo apellido
+        es_comun = "GONZALES" in palabras_busq_s or "RODRIGUES" in palabras_busq_s or "MORALES" in palabras_busq_s
+        match_dos_palabras = len(palabras_busq_s & {norm_ap(p) for p in (palabras_comp or palabras_corto)}) >= 2
+
+        if not coincide_inicial and not match_dos_palabras:
+            continue
+        if es_comun and not coincide_inicial and not match_dos_palabras:
             continue
 
-        score = 2 + (1 if coincide_nombre else 0)
+        score = (3 if match_ap_corto else 2) + (2 if coincide_inicial else 0) + (2 if match_dos_palabras else 0)
         if score > mejor_score:
             mejor_score = score
             mejor = ch
+
     return mejor
 
 
@@ -678,10 +736,23 @@ def parsear_cmpc_operacional(xlsx_bytes: bytes, year: int, month: int):
                 f_norm = normalizar_texto(col_f)
 
                 # Detectar cambios de sección en Bloque Izquierdo (Cols A-D)
-                if "DISPONIBILIZADO" in b_norm or "PROGRAMA" in b_norm or "DISPONIBILIZADO" in a_norm:
+                # IMPORTANTE: DISPONIBILIZADOS (viajando hoy) vs DISPONIBLES (sin carga en San Javier)
+                # están en la misma columna B; se diferencian por el encabezado de bloque.
+                es_hdr_disponibilizados = (
+                    "DISPONIBILIZADO" in b_norm or "DISPONIBILIZADO" in a_norm
+                    or b_norm in ("PROGRAMA", "PROGRAMACION", "PROGRAMADOS", "VIAJANDO")
+                )
+                es_hdr_disponibles = (
+                    not es_hdr_disponibilizados
+                    and (
+                        ("DISPONIBLE" in b_norm and len(b_norm) <= 32)
+                        or ("DISPONIBLE" in a_norm and len(a_norm) <= 32)
+                    )
+                )
+                if es_hdr_disponibilizados:
                     sec_izq = "DISPONIBILIZADOS"
                     continue
-                if b_norm in ("DISPONIBLE", "DISPONIBLES") or a_norm in ("DISPONIBLE", "DISPONIBLES"):
+                if es_hdr_disponibles:
                     sec_izq = "DISPONIBLES"
                     continue
 
@@ -704,6 +775,7 @@ def parsear_cmpc_operacional(xlsx_bytes: bytes, year: int, month: int):
                             "conductor_raw": col_b,
                             "conductor_norm": b_norm,
                             "hora_descarga": "",
+                            "hora_presentacion": "",
                             "destino": expandir_glosario_ruta(col_c or col_a),
                             "ot": limpiar_ot(col_d),
                             "tipo_retorno": "",
@@ -720,6 +792,7 @@ def parsear_cmpc_operacional(xlsx_bytes: bytes, year: int, month: int):
                             "conductor_raw": col_b,
                             "conductor_norm": b_norm,
                             "hora_descarga": formatear_hora_celda(celda(0)),
+                            "hora_presentacion": extraer_hora_texto(col_c),
                             "destino": expandir_glosario_ruta(col_c),
                             "ot": limpiar_ot(col_d),
                             "tipo_retorno": "",
@@ -736,6 +809,7 @@ def parsear_cmpc_operacional(xlsx_bytes: bytes, year: int, month: int):
                             "conductor_raw": col_b,
                             "conductor_norm": b_norm,
                             "hora_descarga": formatear_hora_celda(celda(0)),
+                            "hora_presentacion": extraer_hora_texto(col_c),
                             "destino": expandir_glosario_ruta(col_c) if col_c else "San Javier (Sin carga CMPC)",
                             "ot": limpiar_ot(col_d),
                             "tipo_retorno": "",
@@ -756,6 +830,7 @@ def parsear_cmpc_operacional(xlsx_bytes: bytes, year: int, month: int):
                         "conductor_raw": col_f,
                         "conductor_norm": f_norm,
                         "hora_descarga": formatear_hora_celda(celda(4)),
+                        "hora_presentacion": "",
                         "destino": detalle_ret,
                         "ot": "",
                         "tipo_retorno": tipo_ret,
@@ -978,6 +1053,8 @@ def auditar_y_cruzar_drive(choferes_db, progs_db, year: int, month: int, persist
         hora_desc = (ev_ret["hora_descarga"] if ev_ret and ev_ret["hora_descarga"] else
                      (ev_viaje["hora_descarga"] if ev_viaje and ev_viaje["hora_descarga"] else
                       (ev_disp["hora_descarga"] if ev_disp else "")))
+        hora_pres = (ev_viaje.get("hora_presentacion", "") if ev_viaje else
+                     (ev_disp.get("hora_presentacion", "") if ev_disp else ""))
         tipo_ret = ev_ret["tipo_retorno"] if ev_ret else ""
         zona_ret = ev_ret["zona_retorno"] if ev_ret else (ev_disp["zona_retorno"] if ev_disp else "")
         destino_final = (
@@ -1053,6 +1130,7 @@ def auditar_y_cruzar_drive(choferes_db, progs_db, year: int, month: int, persist
                     destino=destino_final[:160],
                     ot=ot_final[:40],
                     hora_descarga=hora_desc[:40],
+                    hora_presentacion=hora_pres[:32],
                     zona_retorno=zona_ret[:60],
                     programado_manana=prog_manana_txt[:180],
                     trazabilidad=traza_str,
@@ -1071,6 +1149,8 @@ def auditar_y_cruzar_drive(choferes_db, progs_db, year: int, month: int, persist
                 if ot_final:
                     prog_db.ot = ot_final[:40]
                 prog_db.hora_descarga = hora_desc[:40]
+                if hora_pres:
+                    prog_db.hora_presentacion = hora_pres[:32]
                 prog_db.zona_retorno = zona_ret[:60]
                 prog_db.programado_manana = prog_manana_txt[:180]
                 prog_db.trazabilidad = traza_str
@@ -1478,10 +1558,12 @@ def api_dashboard():
             ausentes_hoy_cnt += 1
         elif "DISPONIBLE" in est_up:
             disponibles_sj_cnt += 1
-        elif "RETORNO CON CARGA" in est_up or "RETORNO CON CARGA" in tipo_ret.upper():
+        elif "RETORNO CON CARGA" in est_up or "RETORNO CON CARGA" in tipo_ret.upper() or "R-CARGA" in tipo_ret.upper():
             retornos_carga_cnt += 1
-        elif "RETORNO VAC" in est_up or "RETORNO VAC" in tipo_ret.upper():
+        elif "RETORNO VAC" in est_up or "RETORNO VAC" in tipo_ret.upper() or "VACIO" in tipo_ret.upper():
             retornos_vacio_cnt += 1
+        elif "RETORNO" in est_up:
+            retornos_carga_cnt += 1
         elif en_cam:
             viajando_hoy_cnt += 1
 
@@ -1500,6 +1582,7 @@ def api_dashboard():
             "es_ausencia": bool(aus),
             "horas_hoy": hc,
             "hora_descarga": hora_desc,
+            "hora_presentacion": (p_hoy.hora_presentacion or "") if p_hoy else "",
             "destino_hoy": dest_hoy,
             "ot_hoy": ot_hoy,
             "tipo_retorno": tipo_ret,
@@ -2023,7 +2106,8 @@ HTML_TEMPLATE = """<!DOCTYPE html>
               <th>Conductor</th>
               <th>Tracto / Remolque</th>
               <th>Estado Hoy</th>
-              <th>Hora Descarga</th>
+              <th>Hora Llegada / Descarga</th>
+              <th>Hora Carga</th>
               <th>Ruta / Destino / Trazabilidad</th>
               <th>Retorno & Zona</th>
               <th>Programado Mañana (<span id="lblFechaManana">--</span>)</th>
@@ -2031,6 +2115,30 @@ HTML_TEMPLATE = """<!DOCTYPE html>
             </tr>
           </thead>
           <tbody id="hoyBody"></tbody>
+        </table>
+      </div>
+
+      <!-- PANEL SEPARADO: DISPONIBLES EN SAN JAVIER (SIN CARGA CMPC) -->
+      <div class="panel" id="panelDisponiblesSJ" style="border-color:rgba(6,182,212,.45);">
+        <div class="panel-hdr">
+          <div>
+            <h3 class="panel-title" style="color:#22d3ee;">Equipos Disponibles en San Javier — Sin Carga CMPC (<span id="cntDispSJ">0</span>)</h3>
+            <div style="font-size:12px;color:var(--muted);margin-top:2px;">Separados automáticamente del bloque DISPONIBLES (Col B) con su hora de llegada/descarga (Col A).</div>
+          </div>
+        </div>
+        <table>
+          <thead>
+            <tr>
+              <th>Trío</th>
+              <th>Conductor</th>
+              <th>Tracto / Remolque</th>
+              <th>Hora Llegada / Descarga</th>
+              <th>Flete Comercial / Detalle</th>
+              <th>Programado Mañana</th>
+              <th>Acción</th>
+            </tr>
+          </thead>
+          <tbody id="dispSJBody"></tbody>
         </table>
       </div>
 
@@ -2330,15 +2438,34 @@ function badgeEstadoOp(est, esAus) {
 
 function renderOperacionHoy() {
   const q = (document.getElementById('buscadorChofer').value || '').toLowerCase().trim();
+  const matchQ = (o) => {
+    if (!q) return true;
+    const hay = `${o.nombre} ${o.tracto} ${o.trio} ${o.destino_hoy} ${o.trazabilidad} ${o.zona_retorno}`.toLowerCase();
+    return hay.includes(q);
+  };
+
+  // Separar explícitamente los Disponibles en San Javier del resto de la flota en operación
+  const dispList = DATA.operacion_hoy.filter(o => matchQ(o) && (o.estado_hoy || '').toUpperCase().includes('DISPONIBLE'));
+  document.getElementById('cntDispSJ').textContent = dispList.length;
+  document.getElementById('dispSJBody').innerHTML = dispList.length ? dispList.map(o => `
+    <tr>
+      <td><span class="trio-tag">${o.trio}</span></td>
+      <td style="white-space:nowrap;"><strong>${o.nombre}</strong></td>
+      <td style="white-space:nowrap;">${o.tracto} / ${o.remolque}</td>
+      <td style="white-space:nowrap;color:#22d3ee;font-weight:700;">${o.hora_descarga || '<span style="color:var(--muted);">Sin hora</span>'}</td>
+      <td><div class="traza-txt">${o.destino_hoy || 'San Javier (Sin carga CMPC)'}</div></td>
+      <td><div class="traza-txt" style="color:#c084fc;">${o.programado_manana || '<span style="color:var(--muted);">-</span>'}</div></td>
+      <td><button class="cell-btn" style="background:var(--surface2);color:var(--text);" onclick="abrirModal(${o.chofer_id},'${o.nombre.replace(/'/g,"\\'")}','${DATA.fecha_foco}','${DATA.fecha_foco_cl}','${o.estado_hoy}',${o.horas_hoy},4,4,'${o.ot_hoy}','${o.destino_hoy.replace(/'/g,"\\'")}')">Editar</button></td>
+    </tr>
+  `).join('') : '<tr><td colspan="7" style="color:var(--muted);">Sin equipos en bloque DISPONIBLES para esta fecha. Pulsa "Sincronizar Drive (JSON)" para actualizar desde la planilla CMPC.</td></tr>';
+
   const lista = DATA.operacion_hoy.filter(o => {
+    if (!matchQ(o)) return false;
     const u = (o.estado_hoy || '').toUpperCase();
     const tr = (o.tipo_retorno || '').toUpperCase();
-    if (q) {
-      const hay = `${o.nombre} ${o.tracto} ${o.trio} ${o.destino_hoy} ${o.trazabilidad} ${o.zona_retorno}`.toLowerCase();
-      if (!hay.includes(q)) return false;
-    }
+    if (FILTRO_HOY === 'TODOS') return !u.includes('DISPONIBLE');
     if (FILTRO_HOY === 'VIAJANDO') return o.en_ruta && !u.includes('RETORNO') && !u.includes('DISPONIBLE');
-    if (FILTRO_HOY === 'RET_CARGA') return u.includes('RETORNO CON CARGA') || tr.includes('RETORNO CON CARGA');
+    if (FILTRO_HOY === 'RET_CARGA') return u.includes('RETORNO CON CARGA') || tr.includes('RETORNO CON CARGA') || tr.includes('R-CARGA');
     if (FILTRO_HOY === 'RET_VACIO') return u.includes('RETORNO VAC') || tr.includes('RETORNO VAC');
     if (FILTRO_HOY === 'DISPONIBLE') return u.includes('DISPONIBLE');
     if (FILTRO_HOY === 'MANANA') return Boolean(o.programado_manana);
@@ -2359,7 +2486,8 @@ function renderOperacionHoy() {
       <td style="white-space:nowrap;"><strong>${o.nombre}</strong></td>
       <td style="white-space:nowrap;">${o.tracto} / ${o.remolque}</td>
       <td>${badgeEstadoOp(o.estado_hoy, o.es_ausencia)}</td>
-      <td style="white-space:nowrap;color:#fbbf24;font-weight:500;">${o.hora_descarga || '<span style="color:var(--muted);">-</span>'}</td>
+      <td style="white-space:nowrap;color:#fbbf24;font-weight:700;">${o.hora_descarga || '<span style="color:var(--muted);">-</span>'}</td>
+      <td style="white-space:nowrap;color:#60a5fa;font-weight:500;">${o.hora_presentacion || '<span style="color:var(--muted);">-</span>'}</td>
       <td>${rutaCell}</td>
       <td>${retCell}</td>
       <td><div class="traza-txt" style="color:#c084fc;">${o.programado_manana || '<span style="color:var(--muted);">-</span>'}</div></td>
