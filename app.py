@@ -206,11 +206,11 @@ class ProgramacionDiaria(db.Model):
     id = db.Column(db.Integer, primary_key=True)
     fecha = db.Column(db.Date, nullable=False)
     chofer_id = db.Column(db.Integer, db.ForeignKey("choferes.id"), nullable=False)
-    estado_turno = db.Column(db.String(40), default="LIBRE")
-    tipo_retorno = db.Column(db.String(60), default="")
-    hora_presentacion = db.Column(db.String(32), default="")
-    destino = db.Column(db.String(160), default="")
-    ot = db.Column(db.String(40), default="")
+    estado_turno = db.Column(db.String(60), default="LIBRE")
+    tipo_retorno = db.Column(db.String(80), default="")
+    hora_presentacion = db.Column(db.String(60), default="")
+    destino = db.Column(db.String(255), default="")
+    ot = db.Column(db.String(60), default="")
     horas_conduccion = db.Column(db.Float, nullable=True)
     horas_espera = db.Column(db.Float, nullable=True)
     horas_descanso = db.Column(db.Float, nullable=True)
@@ -380,10 +380,18 @@ def init_db():
             "ALTER TABLE programacion_diaria ADD COLUMN IF NOT EXISTS horas_descanso DOUBLE PRECISION",
             "ALTER TABLE programacion_diaria ADD COLUMN IF NOT EXISTS max_tramo_continuo DOUBLE PRECISION",
             "ALTER TABLE programacion_diaria ADD COLUMN IF NOT EXISTS observacion VARCHAR(255) DEFAULT ''",
-            "ALTER TABLE programacion_diaria ADD COLUMN IF NOT EXISTS hora_descarga VARCHAR(40) DEFAULT ''",
-            "ALTER TABLE programacion_diaria ADD COLUMN IF NOT EXISTS zona_retorno VARCHAR(60) DEFAULT ''",
-            "ALTER TABLE programacion_diaria ADD COLUMN IF NOT EXISTS programado_manana VARCHAR(180) DEFAULT ''",
+            "ALTER TABLE programacion_diaria ADD COLUMN IF NOT EXISTS hora_descarga VARCHAR(60) DEFAULT ''",
+            "ALTER TABLE programacion_diaria ADD COLUMN IF NOT EXISTS zona_retorno VARCHAR(80) DEFAULT ''",
+            "ALTER TABLE programacion_diaria ADD COLUMN IF NOT EXISTS programado_manana VARCHAR(255) DEFAULT ''",
             "ALTER TABLE programacion_diaria ADD COLUMN IF NOT EXISTS trazabilidad TEXT DEFAULT ''",
+            "ALTER TABLE programacion_diaria ALTER COLUMN estado_turno TYPE VARCHAR(60)",
+            "ALTER TABLE programacion_diaria ALTER COLUMN tipo_retorno TYPE VARCHAR(80)",
+            "ALTER TABLE programacion_diaria ALTER COLUMN hora_presentacion TYPE VARCHAR(60)",
+            "ALTER TABLE programacion_diaria ALTER COLUMN destino TYPE VARCHAR(255)",
+            "ALTER TABLE programacion_diaria ALTER COLUMN ot TYPE VARCHAR(60)",
+            "ALTER TABLE programacion_diaria ALTER COLUMN hora_descarga TYPE VARCHAR(60)",
+            "ALTER TABLE programacion_diaria ALTER COLUMN zona_retorno TYPE VARCHAR(80)",
+            "ALTER TABLE programacion_diaria ALTER COLUMN programado_manana TYPE VARCHAR(255)",
         ]
         for stmt in alter_stmts:
             try:
