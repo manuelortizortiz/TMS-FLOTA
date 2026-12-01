@@ -1403,6 +1403,8 @@ def agregar_feriado():
 def actualizar_flota(chofer_id):
     data = request.get_json(force=True)
     ch = Chofer.query.get_or_404(chofer_id)
+    if "trio" in data and data["trio"].strip():
+        ch.trio = data["trio"].strip().upper()
     if "nombre_completo" in data and data["nombre_completo"].strip():
         ch.nombre_completo = _title_case_es(data["nombre_completo"].strip())
     if "tracto" in data:
@@ -1411,7 +1413,7 @@ def actualizar_flota(chofer_id):
         ch.semirremolque = data["remolque"].strip().upper() or "PENDIENTE"
     if "tipo_equipo" in data:
         ch.equipo = data["tipo_equipo"].strip().upper()
-    if "estado" in data:
+    if "estado" in data and data["estado"].strip():
         ch.estado = data["estado"].strip()
     db.session.commit()
     return jsonify({"status": "ok"})
@@ -1645,8 +1647,8 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     </div>
     <div class="controls">
       <select id="mesSelect" onchange="cambiarMes()">
-        <option value="2026-11" selected>Noviembre 2026</option>
-        <option value="2026-12">Diciembre 2026</option>
+        <option value="2026-11">Noviembre 2026</option>
+        <option value="2026-12" selected>Diciembre 2026</option>
         <option value="2027-01">Enero 2027</option>
       </select>
       <input type="date" id="fechaFocoInput" title="Fecha operativa" onchange="cargarTodo()" />
@@ -1879,7 +1881,7 @@ function cambiarMes() {
 
 async function cargarTodo() {
   const [y, m] = document.getElementById('mesSelect').value.split('-');
-  const fFoco = document.getElementById('fechaFocoInput').value || '2026-11-30';
+  const fFoco = document.getElementById('fechaFocoInput').value || '2026-12-01';
   const res = await fetch(`/api/dashboard?year=${y}&month=${m}&fecha_foco=${fFoco}`);
   DATA = await res.json();
 
@@ -2122,17 +2124,33 @@ async function guardarModalTurno() {
 }
 
 function renderFlota() {
-  document.getElementById('flotaBody').innerHTML = DATA.conductores.map(c => `
+  const triosOps = ['T01','T02','T03','T04','T05','T06','T07','T08','T09','T10','T11','RESERVA','VOL','INACTIVO'];
+  const estadosOps = ['Activo', 'Inactivo', 'Reserva', 'Licencia Médica', 'Vacaciones'];
+  document.getElementById('flotaBody').innerHTML = DATA.conductores.map(c => {
+    const tActual = (c.trio || 'T01').toUpperCase();
+    const tLista = triosOps.includes(tActual) ? triosOps : [tActual, ...triosOps];
+    const eActual = c.estado_chofer || 'Activo';
+    const eLista = estadosOps.some(e => e.toLowerCase() === eActual.toLowerCase()) ? estadosOps : [eActual, ...estadosOps];
+    const badgeCls = c.activo ? 'ok' : 'bad';
+    return `
     <tr>
-      <td><span class="trio-tag">${c.trio}</span></td>
+      <td>
+        <select id="trio-${c.id}" style="font-weight:700;color:#f97316;padding:6px 8px;">
+          ${tLista.map(t => `<option value="${t}" ${t===tActual?'selected':''}>${t}</option>`).join('')}
+        </select>
+      </td>
       <td><input id="nm-${c.id}" value="${c.nombre}" style="width:220px;font-weight:700;"></td>
       <td>${c.tipo_equipo}</td>
-      <td><input id="tr-${c.id}" value="${c.tracto}" style="width:110px;"></td>
-      <td><input id="rm-${c.id}" value="${c.remolque}" style="width:110px;"></td>
-      <td>${c.estado_chofer}</td>
+      <td><input id="tr-${c.id}" value="${c.tracto}" style="width:105px;"></td>
+      <td><input id="rm-${c.id}" value="${c.remolque}" style="width:105px;"></td>
+      <td>
+        <select id="est-${c.id}" style="padding:6px 8px;font-weight:700;color:${c.activo?'#34d399':'#f87171'};">
+          ${eLista.map(e => `<option value="${e}" ${e.toLowerCase()===eActual.toLowerCase()?'selected':''}>${e}</option>`).join('')}
+        </select>
+      </td>
       <td><button class="btn-accent" onclick="guardarFlota(${c.id})">Guardar</button></td>
     </tr>
-  `).join('');
+  `}).join('');
 }
 
 function renderContingencias() {
@@ -2143,15 +2161,19 @@ function renderContingencias() {
 }
 
 async function guardarFlota(id) {
-  await fetch('/api/flota/' + id, {
+  const res = await fetch('/api/flota/' + id, {
     method: 'POST', headers: {'Content-Type': 'application/json'},
     body: JSON.stringify({
+      trio: document.getElementById('trio-' + id).value,
       nombre_completo: document.getElementById('nm-' + id).value,
       tracto: document.getElementById('tr-' + id).value,
-      remolque: document.getElementById('rm-' + id).value
+      remolque: document.getElementById('rm-' + id).value,
+      estado: document.getElementById('est-' + id).value
     })
   });
-  cargarTodo();
+  if (res.ok) {
+    await cargarTodo();
+  }
 }
 
 async function agregarFeriado() {
@@ -2216,7 +2238,7 @@ function copiarWhatsapp() {
   alert('Reporte copiado al portapapeles.');
 }
 
-document.getElementById('fechaFocoInput').value = '2026-11-30';
+document.getElementById('fechaFocoInput').value = '2026-12-01';
 cargarTodo();
 setInterval(() => {
   if (AUTO_REFRESH && document.getElementById('modalTurno').classList.contains('hidden')) {
