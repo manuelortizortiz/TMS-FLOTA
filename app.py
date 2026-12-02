@@ -221,6 +221,7 @@ class ProgramacionDiaria(db.Model):
     zona_retorno = db.Column(db.String(60), default="")
     programado_manana = db.Column(db.String(180), default="")
     trazabilidad = db.Column(db.Text, default="")
+    bono_feriado_aplicado = db.Column(db.Boolean, default=False)
 
 
 class ParametrosLegales(db.Model):
@@ -316,7 +317,7 @@ def expandir_glosario_ruta(texto: str) -> str:
         return ""
     s = str(texto).strip()
     # Reemplazos de siglas operacionales exactas (respetando bordes de palabra)
-    s = re.sub(r"\bCMPC\b", "CMPC Maule", s, flags=re.IGNORECASE)
+    s = re.sub(r"\bCMPC(?:\s+MAULE)?\b", "CMPC Maule", s, flags=re.IGNORECASE)
     s = re.sub(r"\bSAI\b", "San Antonio", s, flags=re.IGNORECASE)
     s = re.sub(r"\bSTGO\b", "Santiago", s, flags=re.IGNORECASE)
     s = re.sub(r"\bVALPO\b", "Valparaíso", s, flags=re.IGNORECASE)
@@ -392,6 +393,7 @@ def init_db():
             "ALTER TABLE programacion_diaria ALTER COLUMN hora_descarga TYPE VARCHAR(60)",
             "ALTER TABLE programacion_diaria ALTER COLUMN zona_retorno TYPE VARCHAR(80)",
             "ALTER TABLE programacion_diaria ALTER COLUMN programado_manana TYPE VARCHAR(255)",
+            "ALTER TABLE programacion_diaria ADD COLUMN IF NOT EXISTS bono_feriado_aplicado BOOLEAN DEFAULT FALSE",
         ]
         for stmt in alter_stmts:
             try:
@@ -818,7 +820,7 @@ def parsear_cmpc_operacional(xlsx_bytes: bytes, year: int, month: int):
                             "conductor_norm": b_norm,
                             "hora_descarga": formatear_hora_celda(celda(0)),
                             "hora_presentacion": extraer_hora_texto(col_c),
-                            "destino": expandir_glosario_ruta(col_c) if col_c else "San Javier (Sin carga CMPC)",
+                            "destino": (f"Orden #{col_c.split('.')[0]}" if re.fullmatch(r"\d+(?:\.0+)?", col_c) else expandir_glosario_ruta(col_c)) if col_c else "San Javier (Sin carga CMPC)",
                             "ot": limpiar_ot(col_d),
                             "tipo_retorno": "",
                             "zona_retorno": "San Javier",
@@ -1088,8 +1090,12 @@ def auditar_y_cruzar_drive(choferes_db, progs_db, year: int, month: int, persist
         if ev_viaje:
             pasos_traza.append(f"Viaja hoy: {ev_viaje['destino'] or 'Ruta CMPC'}")
         if ev_ret:
-            z_txt = f" ({zona_ret})" if zona_ret else ""
-            pasos_traza.append(f"{tipo_ret}{z_txt}: {ev_ret['destino'] or 'Sin detalle'}")
+            if tipo_ret == "POR DESCARGAR":
+                z_txt = f" en {zona_ret}" if zona_ret else ""
+                pasos_traza.append(f"Por descargar{z_txt}: {ev_ret['destino'] or 'Sin detalle'}")
+            else:
+                z_txt = f" (desde {zona_ret})" if zona_ret else ""
+                pasos_traza.append(f"{tipo_ret}{z_txt}: {ev_ret['destino'] or 'Sin detalle'}")
         if ev_disp:
             pasos_traza.append("Disponible San Javier")
 
@@ -1345,9 +1351,10 @@ def evaluar_conductor_mes(chofer: Chofer, year: int, month: int, prog_map: dict,
             total_espera += h_esp
             total_descanso += h_desc
 
+            es_dom_o_fer = (f_str in domingos_mes) or (f_str in feriados_mes)
             if f_str in domingos_mes:
                 domingos_trabajados.add(f_str)
-            if f_str in feriados_mes:
+            if es_dom_o_fer and bool(getattr(p, "bono_feriado_aplicado", False)):
                 dias_feriados_trabajados += 1
 
             if h_cond > MAX_CONDUCCION_DIA:
@@ -1597,6 +1604,8 @@ def api_dashboard():
             "zona_retorno": zona_ret,
             "programado_manana": prog_man,
             "trazabilidad": traza,
+            "bono_feriado_aplicado": bool(getattr(p_hoy, "bono_feriado_aplicado", False)) if p_hoy else False,
+            "es_dom_o_fer": (foco_dt.weekday() == 6) or (foco_iso in feriados_mes),
         })
 
     activos = [r for r in resultados if r["activo"]]
@@ -1637,6 +1646,7 @@ def api_dashboard():
                 "horas_descanso": hd,
                 "destino": p.destino if p else "",
                 "ot": p.ot if p else "",
+                "bono_feriado_aplicado": bool(getattr(p, "bono_feriado_aplicado", False)) if p else False,
             })
         matriz.append({
             "chofer_id": ch.id,
@@ -1727,6 +1737,8 @@ def actualizar_turno():
         p.ot = limpiar_ot(data["ot"])[:40]
     if "RETORNO" in estado.upper():
         p.tipo_retorno = estado
+    if "bono_feriado_aplicado" in data:
+        p.bono_feriado_aplicado = bool(data["bono_feriado_aplicado"])
 
     db.session.commit()
     return jsonify({"status": "ok"})
@@ -1766,6 +1778,29 @@ def actualizar_flota(chofer_id):
         ch.estado = data["estado"].strip()
     db.session.commit()
     return jsonify({"status": "ok"})
+
+
+@app.route("/api/flota/<int:chofer_id>", methods=["DELETE"])
+def eliminar_chofer(chofer_id):
+    master_env = os.environ.get("MASTER_KEY", "").strip()
+    if not master_env:
+        return jsonify({
+            "status": "error",
+            "error": "Borrado bloqueado: configure MASTER_KEY en Coolify."
+        }), 403
+    data = request.get_json(silent=True) or {}
+    clave_ingresada = str(data.get("master_key") or request.headers.get("X-Master-Key") or "").strip()
+    if not clave_ingresada or not hmac.compare_digest(clave_ingresada, master_env):
+        return jsonify({
+            "status": "error",
+            "error": "Clave Maestra incorrecta. El conductor no fue eliminado."
+        }), 403
+
+    ch = Chofer.query.get_or_404(chofer_id)
+    ProgramacionDiaria.query.filter_by(chofer_id=ch.id).delete()
+    db.session.delete(ch)
+    db.session.commit()
+    return jsonify({"status": "ok", "deleted_id": chofer_id})
 
 
 # ==============================================================================
@@ -2294,6 +2329,10 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         <div class="form-row"><label>Desc. (h)</label><input type="number" step="0.5" id="mHDesc"></div>
         <div class="form-row"><label>OT</label><input type="text" id="mOt"></div>
       </div>
+      <div class="form-row" style="margin-top:8px;padding:8px 10px;background:var(--surface2);border:1px solid var(--border);border-radius:8px;display:flex;align-items:center;gap:8px;">
+        <input type="checkbox" id="mBonoFeriado" style="width:auto;" />
+        <label for="mBonoFeriado" style="margin:0;color:#34d399;font-weight:500;cursor:pointer;">Aplicar Bono Feriado / Domingo ($40.000) — solo manual</label>
+      </div>
       <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:12px;">
         <button onclick="cerrarModal()">Cancelar</button>
         <button class="btn-accent" onclick="guardarModalTurno()">Guardar Turno</button>
@@ -2390,7 +2429,7 @@ function cambiarMes() {
 
 async function cargarTodo() {
   const [y, m] = document.getElementById('mesSelect').value.split('-');
-  const fFoco = document.getElementById('fechaFocoInput').value || '2026-12-01';
+  const fFoco = document.getElementById('fechaFocoInput').value || '2026-12-02';
   const res = await fetch(`/api/dashboard?year=${y}&month=${m}&fecha_foco=${fFoco}`);
   DATA = await res.json();
 
@@ -2428,7 +2467,7 @@ function renderKPIs() {
     <div class="kpi" style="--kpi-color:#3b82f6;"><div class="kpi-title">Viajando Hoy (${DATA.fecha_foco_cl})</div><div class="kpi-val" style="color:#60a5fa;">${k.viajando_hoy}</div><div class="kpi-sub">${k.ausentes_hoy} con ausencia hoy</div></div>
     <div class="kpi" style="--kpi-color:#f97316;"><div class="kpi-title">Retornos Hoy</div><div class="kpi-val" style="color:#fb923c;">${totRet}</div><div class="kpi-sub">${k.retornos_carga} con carga • ${k.retornos_vacio} vacíos</div></div>
     <div class="kpi" style="--kpi-color:#06b6d4;"><div class="kpi-title">Disponibles San Javier</div><div class="kpi-val" style="color:#22d3ee;">${k.disponibles_sj}</div><div class="kpi-sub">Sin carga CMPC asignada</div></div>
-    <div class="kpi" style="--kpi-color:#8b5cf6;"><div class="kpi-title">Programados Mañana (${DATA.fecha_manana_cl})</div><div class="kpi-val" style="color:#c084fc;">${k.programados_manana}</div><div class="kpi-sub">Columna J / hoja siguiente</div></div>
+    <div class="kpi" style="--kpi-color:#8b5cf6;"><div class="kpi-title">Programados Mañana (${DATA.fecha_manana_cl})</div><div class="kpi-val" style="color:#c084fc;">${k.programados_manana}</div><div class="kpi-sub">Viajes agendados día siguiente</div></div>
     <div class="kpi" style="--kpi-color:#10b981;"><div class="kpi-title">Despachos Mes & Jornada</div><div class="kpi-val" style="color:#34d399;">${k.despachos_mes}</div><div class="kpi-sub">Cumplen: ${k.cumplen_jornada}/${k.total_activos} • Bono: $${k.total_bono_feriados.toLocaleString('es-CL')}</div></div>
   `;
 }
@@ -2463,7 +2502,7 @@ function renderOperacionHoy() {
       <td style="white-space:nowrap;color:#22d3ee;font-weight:700;">${o.hora_descarga || '<span style="color:var(--muted);">Sin hora</span>'}</td>
       <td><div class="traza-txt">${o.destino_hoy || 'San Javier (Sin carga CMPC)'}</div></td>
       <td><div class="traza-txt" style="color:#c084fc;">${o.programado_manana || '<span style="color:var(--muted);">-</span>'}</div></td>
-      <td><button class="cell-btn" style="background:var(--surface2);color:var(--text);" onclick="abrirModal(${o.chofer_id},'${o.nombre.replace(/'/g,"\\'")}','${DATA.fecha_foco}','${DATA.fecha_foco_cl}','${o.estado_hoy}',${o.horas_hoy},4,4,'${o.ot_hoy}','${o.destino_hoy.replace(/'/g,"\\'")}')">Editar</button></td>
+      <td><button class="cell-btn" style="background:var(--surface2);color:var(--text);" onclick="abrirModal(${o.chofer_id},'${o.nombre.replace(/'/g,"\\'")}','${DATA.fecha_foco}','${DATA.fecha_foco_cl}','${o.estado_hoy}',${o.horas_hoy},4,4,'${o.ot_hoy}','${o.destino_hoy.replace(/'/g,"\\'")}',${o.bono_feriado_aplicado})">Editar</button></td>
     </tr>
   `).join('') : '<tr><td colspan="7" style="color:var(--muted);">Sin equipos en bloque DISPONIBLES para esta fecha. Pulsa "Sincronizar Drive (JSON)" para actualizar desde la planilla CMPC.</td></tr>';
 
@@ -2482,8 +2521,10 @@ function renderOperacionHoy() {
   });
 
   document.getElementById('hoyBody').innerHTML = lista.map(o => {
+    const esPorDesc = (o.tipo_retorno || '').toUpperCase().includes('POR DESCARGAR') || (o.estado_hoy || '').toUpperCase().includes('POR DESCARGAR');
+    const lblZona = esPorDesc ? 'Descarga en' : 'Origen';
     const retCell = o.tipo_retorno
-      ? `${badgeEstadoOp(o.tipo_retorno, false)}${o.zona_retorno ? `<div style="font-size:11px;color:var(--muted);margin-top:2px;">Origen: ${o.zona_retorno}</div>` : ''}`
+      ? `${badgeEstadoOp(o.tipo_retorno, false)}${o.zona_retorno ? `<div style="font-size:11px;color:var(--muted);margin-top:2px;">${lblZona}: ${o.zona_retorno}</div>` : ''}`
       : '<span style="color:var(--muted);">-</span>';
     const rutaCell = o.trazabilidad
       ? `<div class="traza-txt">${o.trazabilidad}</div>`
@@ -2499,7 +2540,7 @@ function renderOperacionHoy() {
       <td>${rutaCell}</td>
       <td>${retCell}</td>
       <td><div class="traza-txt" style="color:#c084fc;">${o.programado_manana || '<span style="color:var(--muted);">-</span>'}</div></td>
-      <td><button class="cell-btn" style="background:var(--surface2);color:var(--text);" onclick="abrirModal(${o.chofer_id},'${o.nombre.replace(/'/g,"\\'")}','${DATA.fecha_foco}','${DATA.fecha_foco_cl}','${o.estado_hoy}',${o.horas_hoy},4,4,'${o.ot_hoy}','${o.destino_hoy.replace(/'/g,"\\'")}')">Editar</button></td>
+      <td><button class="cell-btn" style="background:var(--surface2);color:var(--text);" onclick="abrirModal(${o.chofer_id},'${o.nombre.replace(/'/g,"\\'")}','${DATA.fecha_foco}','${DATA.fecha_foco_cl}','${o.estado_hoy}',${o.horas_hoy},4,4,'${o.ot_hoy}','${o.destino_hoy.replace(/'/g,"\\'")}',${o.bono_feriado_aplicado})">Editar</button></td>
     </tr>
   `}).join('');
 }
@@ -2575,7 +2616,7 @@ function renderMatriz() {
       else if (u.includes('RETORNO VAC')) { cls = 'vacio'; lbl = 'VAC'; }
       else if (u.includes('RETORNO')) { cls = 'ret'; lbl = 'RET'; }
       else if (d.en_camion) { cls = 'ruta'; lbl = 'RUTA'; }
-      return `<td style="text-align:center;padding:4px;"><button class="cell-btn ${cls}" title="${d.fecha_cl}: ${d.estado} ${d.destino}" onclick="clicCeldaMatriz(${m.chofer_id},'${m.nombre.replace(/'/g,"\\'")}','${d.fecha}','${d.fecha_cl}','${d.estado}',${d.horas_conduccion},${d.horas_espera},${d.horas_descanso},'${d.ot}','${d.destino.replace(/'/g,"\\'")}')">${lbl}</button></td>`;
+      return `<td style="text-align:center;padding:4px;"><button class="cell-btn ${cls}" title="${d.fecha_cl}: ${d.estado} ${d.destino}" onclick="clicCeldaMatriz(${m.chofer_id},'${m.nombre.replace(/'/g,"\\'")}','${d.fecha}','${d.fecha_cl}','${d.estado}',${d.horas_conduccion},${d.horas_espera},${d.horas_descanso},'${d.ot}','${d.destino.replace(/'/g,"\\'")}',${d.bono_feriado_aplicado})">${lbl}</button></td>`;
     }).join('');
     return `<tr><td class="sticky-col"><span class="trio-tag">${m.trio}</span></td><td class="sticky-col-2"><strong>${m.nombre}</strong></td>${tds}</tr>`;
   }).join('');
@@ -2583,7 +2624,7 @@ function renderMatriz() {
   document.getElementById('matrizWrap').innerHTML = `<table><thead><tr><th class="sticky-col">Trío</th><th class="sticky-col-2">Conductor</th>${diasHdr}</tr></thead><tbody>${rows}</tbody></table>`;
 }
 
-async function clicCeldaMatriz(choferId, nombre, fechaIso, fechaCl, estado, hCond, hEsp, hDesc, ot, destino) {
+async function clicCeldaMatriz(choferId, nombre, fechaIso, fechaCl, estado, hCond, hEsp, hDesc, ot, destino, bonoAplicado=false) {
   if (PINCEL_ACTUAL !== 'MODAL') {
     const est = PINCEL_ACTUAL;
     let hc = 0, he = 0, hd = 0;
@@ -2597,7 +2638,7 @@ async function clicCeldaMatriz(choferId, nombre, fechaIso, fechaCl, estado, hCon
     cargarTodo();
     return;
   }
-  abrirModal(choferId, nombre, fechaIso, fechaCl, estado, hCond, hEsp, hDesc, ot, destino);
+  abrirModal(choferId, nombre, fechaIso, fechaCl, estado, hCond, hEsp, hDesc, ot, destino, bonoAplicado);
 }
 
 function setModalEstado(est) {
@@ -2611,7 +2652,7 @@ function setModalEstado(est) {
   ajustarHorasDefecto();
 }
 
-function abrirModal(choferId, nombre, fechaIso, fechaCl, estado, hCond, hEsp, hDesc, ot, destino) {
+function abrirModal(choferId, nombre, fechaIso, fechaCl, estado, hCond, hEsp, hDesc, ot, destino, bonoAplicado=false) {
   MODAL_CTX = { chofer_id: choferId, fecha: fechaIso };
   document.getElementById('modalTitulo').textContent = `${nombre} — ${fechaCl}`;
   const validos = ['VIAJANDO HOY','RETORNO CON CARGA','RETORNO VACÍO','DISPONIBLE SAN JAVIER','LIBRE','Permiso','Licencia Médica','Vacaciones','Taller'];
@@ -2622,6 +2663,7 @@ function abrirModal(choferId, nombre, fechaIso, fechaCl, estado, hCond, hEsp, hD
   if (hDesc > 0) document.getElementById('mHDesc').value = hDesc;
   document.getElementById('mOt').value = ot || '';
   document.getElementById('mDestino').value = destino || '';
+  document.getElementById('mBonoFeriado').checked = Boolean(bonoAplicado);
   document.getElementById('modalTurno').classList.remove('hidden');
 }
 
@@ -2647,6 +2689,7 @@ async function guardarModalTurno() {
       horas_descanso: parseFloat(document.getElementById('mHDesc').value || '0'),
       ot: document.getElementById('mOt').value,
       destino: document.getElementById('mDestino').value,
+      bono_feriado_aplicado: document.getElementById('mBonoFeriado').checked,
     })
   });
   cerrarModal();
@@ -2677,7 +2720,10 @@ function renderFlota() {
           ${eLista.map(e => `<option value="${e}" ${e.toLowerCase()===eActual.toLowerCase()?'selected':''}>${e}</option>`).join('')}
         </select>
       </td>
-      <td><button class="btn-accent" onclick="guardarFlota(${c.id})">Guardar</button></td>
+      <td style="white-space:nowrap;">
+        <button class="btn-accent" onclick="guardarFlota(${c.id})" style="margin-right:4px;">Guardar</button>
+        <button class="btn-danger" onclick="eliminarChofer(${c.id}, '${c.nombre.replace(/'/g,"\\'")}')">Eliminar 🔒</button>
+      </td>
     </tr>
   `}).join('');
 }
@@ -2694,6 +2740,22 @@ async function guardarFlota(id) {
     })
   });
   if (res.ok) await cargarTodo();
+}
+
+async function eliminarChofer(id, nombre) {
+  const clave = prompt('Eliminar conductor "' + nombre + '" y su programación. Ingrese la Clave Maestra:');
+  if (clave === null) return;
+  const res = await fetch('/api/flota/' + id, {
+    method: 'DELETE',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({ master_key: clave })
+  });
+  const d = await res.json();
+  if (!res.ok) {
+    alert(d.error || 'No autorizado.');
+    return;
+  }
+  await cargarTodo();
 }
 
 // === CONTINGENCIAS CRUD + CLAVE MAESTRA ===
@@ -2857,7 +2919,7 @@ function copiarWhatsapp() {
   alert('Reporte copiado al portapapeles.');
 }
 
-document.getElementById('fechaFocoInput').value = '2026-12-01';
+document.getElementById('fechaFocoInput').value = '2026-12-02';
 cargarTodo();
 setInterval(() => {
   if (AUTO_REFRESH && document.getElementById('modalTurno').classList.contains('hidden') && document.getElementById('modalCont').classList.contains('hidden')) {
